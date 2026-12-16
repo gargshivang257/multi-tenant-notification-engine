@@ -1,10 +1,9 @@
-# C++20 Distributed Multi-Tenant Notification Engine
+# High-Throughput Multi-Tenant Notification Engine
 
-[![CI](https://github.com/gargshivang257/C-Distributed-Multi-Tenant-Notification-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/gargshivang257/C-Distributed-Multi-Tenant-Notification-Engine/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
-A high-throughput, fault-tolerant C++20 notification delivery engine built for multi-tenant workloads. Engineered with lock-free work-stealing queues, zero-allocation hot paths, sharded Redis idempotency, per-tenant noisy-neighbor isolation, circuit breakers, and a one-command Prometheus + Grafana observability stack—verified across **23 unit/stress suites under ASan, TSan, and UBSan** and sustained at **1.32M msg/s with zero messages lost**.
+A high-throughput, fault-tolerant C++20 notification delivery engine built for multi-tenant workloads. Engineered with concurrent work-stealing deques, thread-local hot-path optimizations, Redis-backed idempotency with local LRU fallback, per-tenant noisy-neighbor isolation, circuit breakers, and a one-command Prometheus + Grafana observability stack—tested under ASan, TSan, and UBSan and benchmarked up to **1.32M msg/s** in local load tests.
 
 ---
 
@@ -16,13 +15,13 @@ flowchart LR
     B -->|Throttled| X1[Drop / 429]
     B -->|Allowed| C[Idempotency Engine<br/>SHA-256 + 8-Conn Redis Pool + LRU Fallback]
     C -->|Duplicate| X2[Deduplicated]
-    C -->|Unique| D[Routing Agent<br/>Zero-Copy string_view]
+    C -->|Unique| D[Routing Agent<br/>string_view Inspection]
     D --> E{Queue Depth < 80%?}
     E -->|No| X3[Backpressure Shedding<br/>backpressure_drops_total]
-    E -->|Yes| F[Lock-Free Work-Stealing Deques<br/>alignas64 Ring Buffers]
+    E -->|Yes| F[Work-Stealing Deques<br/>alignas64 Ring Buffers]
     F --> G[Worker Pool]
     G --> H{Poison Pill?<br/>retry_count >= max}
-    H -->|Yes| DLQ[DLQ Manager<br/>DlqSanitizer + RabbitMQ / File Fallback]
+    H -->|Yes| DLQ[DLQ Manager<br/>DlqSanitizer + Queue / File Fallback]
     H -->|No| CB[Circuit Breaker<br/>CLOSED / OPEN / HALF_OPEN]
     CB -->|OPEN| DLQ
     CB -->|CLOSED / HALF_OPEN| P[Provider Adapter<br/>Send]
@@ -38,7 +37,7 @@ flowchart LR
 
 ![Live Grafana Observability Dashboard](docs/grafana-dashboard.png)
 
-Spin up the full stack (**Engine load generator + Redis + RabbitMQ + Prometheus + auto-provisioned 6-panel Grafana dashboard**) with one command:
+Spin up the full stack (**Engine load generator + Redis + Prometheus + auto-provisioned 6-panel Grafana dashboard**) with one command:
 
 ```bash
 docker compose up --build
@@ -46,13 +45,12 @@ docker compose up --build
 
 * **Grafana Dashboard:** `http://localhost:3000` (anonymous admin enabled; open **Dashboards → Notification Engine**)
 * **Prometheus UI:** `http://localhost:9091` (scrapes `engine:9090/metrics` every 2s)
-* **RabbitMQ Management:** `http://localhost:15672`
 
 ---
 
 ## Sustained Load Test & Tail Latency (`engine_loadtest`)
 
-Measured across **600,000 notifications** (4 producers, 4 workers, Release build) with strict zero-loss accounting (`submitted == delivered + dlq_routed + rate_limited + deduplicated + backpressure_dropped`):
+Measured across **600,000 notifications** (4 producers, 4 workers, Release build) with end-to-end message accounting (`submitted == delivered + dlq_routed + rate_limited + deduplicated + backpressure_dropped`):
 
 | Scenario | Messages | Throughput (msg/s) | p50 (µs) | p95 (µs) | p99 (µs) | p99.9 (µs) | Delivered | Rate-Limited | DLQ | Lost |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -85,11 +83,11 @@ Measured with **Google Benchmark** (`Release` build, 5 repetitions, median laten
 
 ## Core Engineering Highlights
 
-* **Lock-Free & Cache-Friendly Concurrency:** Power-of-two ring-buffer `LockFreeDeque` with `alignas(64)` cache-line padding separating `head_`, `tail_`, and read-only metadata to eliminate false sharing across worker threads.
-* **Zero-Allocation Hot Paths:** `thread_local` OpenSSL `EVP_MD_CTX` reuse, compile-time LUT hex encoding, `std::string_view` case-insensitive routing, fixed-point `int64_t` millitoken atomics, and `thread_local` log buffers.
-* **Distributed Idempotency:** Atomic Redis `SET NX EX` backed by an 8-connection lock-free `RedisConnectionPool`, with automatic fallback to a bounded local LRU cache if Redis is unreachable.
+* **Cache-Friendly Concurrency:** Power-of-two ring-buffer `LockFreeDeque` with `alignas(64)` cache-line padding separating `head_`, `tail_`, and read-only metadata to reduce false sharing across worker threads.
+* **Low-Overhead Hot Paths:** `thread_local` OpenSSL `EVP_MD_CTX` reuse, compile-time LUT hex encoding, `std::string_view` case-insensitive routing, fixed-point `int64_t` millitoken atomics, and `thread_local` log buffers.
+* **Redis-Backed Idempotency:** Atomic Redis `SET NX EX` backed by an 8-connection CAS-pooled `RedisConnectionPool`, with automatic fallback to a bounded local LRU cache if Redis is unreachable.
 * **Multi-Tenant Isolation:** Dedicated per-tenant `alignas(64)` token buckets (`std::shared_mutex` map) paired with a global system ceiling so a noisy tenant cannot starve others.
-* **Fault Tolerance & Graceful Shutdown:** Per-(provider, channel) `CircuitBreaker`, poison-pill detection, non-blocking delayed retry scheduler with jittered backoff, sanitized `DlqManager` (RabbitMQ + append-only fallback), 80% queue-depth backpressure shedding, and `SIGINT`/`SIGTERM` in-flight draining.
+* **Fault Tolerance & Graceful Shutdown:** Per-(provider, channel) `CircuitBreaker`, poison-pill detection, non-blocking delayed retry scheduler with jittered backoff, sanitized `DlqManager` (queue client + append-only fallback), 80% queue-depth backpressure shedding, and `SIGINT`/`SIGTERM` in-flight draining.
 * **Hardened Observability:** Prometheus `/metrics` endpoint with `select()`-based non-blocking accept loops, 5s `SO_RCVTIMEO`/`SO_SNDTIMEO` socket timeouts, and strict path validation.
 
 ---
@@ -105,7 +103,7 @@ sudo apt-get install -y build-essential cmake ninja-build libssl-dev libhiredis-
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target engine_tests notification_engine engine_loadtest --parallel
 
-# Run all 23 unit & stress tests
+# Run unit & stress tests
 ctest --test-dir build --output-on-failure
 
 # Run sustained load & tail-latency benchmark
@@ -137,7 +135,7 @@ ctest --test-dir build -C Release --output-on-failure
 ## Continuous Integration & Sanitizers
 
 Every push to `main` runs a 5-job GitHub Actions matrix on `ubuntu-latest` with a live `redis:7` service container:
-* **Build & Test:** `Release` and `Debug` builds (`23/23` Google Test cases passing).
+* **Build & Test:** `Release` and `Debug` builds (Google Test suite).
 * **AddressSanitizer (`-DENABLE_ASAN=ON`):** Memory safety & leak detection (`detect_leaks=1`).
-* **ThreadSanitizer (`-DENABLE_TSAN=ON`):** Data-race and deadlock verification on lock-free deques and worker pools.
+* **ThreadSanitizer (`-DENABLE_TSAN=ON`):** Data-race and deadlock verification on work-stealing deques and worker pools.
 * **UndefinedBehaviorSanitizer (`-DENABLE_UBSAN=ON`):** Strict UB verification.

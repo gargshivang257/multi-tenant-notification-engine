@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
-project(MultiTenantNotificationEngine LANGUAGES CXX)
+project(MultiTenantNotificationEngine
+    DESCRIPTION "High-Throughput Multi-Tenant Notification Engine"
+    LANGUAGES CXX
+)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

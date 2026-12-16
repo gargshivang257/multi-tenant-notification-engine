@@ -167,7 +167,7 @@ TEST_F(Sprint4Test, GracefulShutdownDrainsAllInFlightMessages) {
     // New work must be rejected after GracefulShutdown begins
     EXPECT_FALSE(pool.EnqueuePayload(MakeSprint4Payload("after-shutdown"), true));
 
-    // Zero messages lost: all 50 processed, 0 routed to DLQ
+    // All 50 submitted messages accounted for: all 50 processed, 0 routed to DLQ
     EXPECT_EQ(provider->CallCount(), kTotal);
     EXPECT_EQ(pool.GetDlqManager().GetTotalRoutedCount(), 0u);
     EXPECT_EQ(pool.GetTotalQueueDepth(), 0u);
@@ -197,7 +197,7 @@ TEST_F(Sprint4Test, GracefulShutdownTimeoutRoutesRemainingToDlq) {
     uint64_t dlq_count = pool.GetDlqManager().GetTotalRoutedCount();
     int processed = provider->CallCount();
 
-    // Zero messages lost: every enqueued message was either processed or routed to DLQ
+    // All enqueued messages accounted for: every enqueued message was either processed or routed to DLQ
     EXPECT_EQ(static_cast<uint64_t>(processed) + dlq_count, static_cast<uint64_t>(enqueued));
     EXPECT_GT(dlq_count, 0u);
 

@@ -89,7 +89,7 @@ void WorkerPool::Start() {
         RetrySchedulerLoop(st);
     });
 
-    std::cout << "[WORKER POOL] Initialized Lock-Free Atomic Work-Stealing Pool. Critical: " << critical_count_
+    std::cout << "[WORKER POOL] Initialized Atomic Work-Stealing Pool. Critical: " << critical_count_
               << " | Dynamic Stealing: " << dynamic_count_ << "\n";
 }
 
@@ -425,13 +425,13 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
                             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
                             if (SafeLogger::Instance().IsEnabled()) {
                                 steal_log_buf.clear();
-                                steal_log_buf.append("[ATOMIC LOCK-FREE SCHEDULER] Dynamic Thread #");
+                                steal_log_buf.append("[ATOMIC SCHEDULER] Dynamic Thread #");
                                 AppendNumber(steal_log_buf, worker_id);
                                 steal_log_buf.append(" STOLE aged message ");
                                 steal_log_buf.append(payload->message_id);
                                 steal_log_buf.append(" (Latency: ");
                                 AppendSignedNumber(steal_log_buf, delta_t);
-                                steal_log_buf.append("ms) lock-free from Thread #");
+                                steal_log_buf.append("ms) from Thread #");
                                 AppendNumber(steal_log_buf, victim_id);
                                 SafeLogger::Instance().LogLine(steal_log_buf);
                             }

@@ -28,7 +28,7 @@ public:
     RedisConnectionPool(const RedisConnectionPool&) = delete;
     RedisConnectionPool& operator=(const RedisConnectionPool&) = delete;
 
-    // Lock-free CAS acquisition of a pooled redisContext*; returns -1 if none available.
+    // Atomic CAS acquisition of a pooled redisContext*; returns -1 if none available.
     int Acquire() noexcept;
     void Release(int index) noexcept;
     redisContext* Get(int index) const noexcept { return slots_[index].ctx; }

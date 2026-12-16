@@ -804,7 +804,7 @@ void PrintSummaryTable(const std::vector<ScenarioResult>& results) {
                   << " | " << r.lost << " |\n";
     }
 
-    std::cout << "\n--- Scenario Details & Zero-Loss Verification ---\n";
+    std::cout << "\n--- Scenario Details & Accounting Verification ---\n";
     for (const auto& r : results) {
         std::cout << "[" << (r.passed ? "PASS" : "FAIL") << "] " << r.name
                   << " (elapsed=" << std::fixed << std::setprecision(3) << r.elapsed_sec << "s"

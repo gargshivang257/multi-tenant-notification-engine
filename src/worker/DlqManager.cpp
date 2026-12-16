@@ -39,12 +39,12 @@ bool DlqManager::RouteToDeadLetter(const NotificationPayload& payload,
         if (rabbit_client_->PublishMessage(dlq_queue_name_, payload)) {
             SafeLogger::Instance().LogLine(
                 "[DLQ MANAGER] Routed message " + payload.message_id +
-                " (" + category_str + ") to RabbitMQ DLQ: " + error_detail);
+                " (" + category_str + ") to queue DLQ: " + error_detail);
             return true;
         }
     }
 
-    // Fallback to local append-only storage when RabbitMQ is unavailable
+    // Fallback to local append-only storage when queue client is unavailable
     {
         std::lock_guard<std::mutex> lock(mutex_);
         local_fallback_.push_back(DlqRecord{

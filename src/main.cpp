@@ -26,7 +26,7 @@ int main() {
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
 
-    SafeLogger::Instance().LogLine("=== STARTING MULTI-TENANT NOTIFICATION ENGINE CORE RUNTIME ===\n");
+    SafeLogger::Instance().LogLine("=== STARTING HIGH-THROUGHPUT MULTI-TENANT NOTIFICATION ENGINE CORE RUNTIME ===\n");
 
     
     std::chrono::seconds cache_ttl(60);
