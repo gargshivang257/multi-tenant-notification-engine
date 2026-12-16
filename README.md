@@ -83,7 +83,7 @@ Measured with **Google Benchmark** (`Release` build, 5 repetitions, median laten
 
 ## Core Engineering Highlights
 
-* **Cache-Friendly Concurrency:** Power-of-two ring-buffer `LockFreeDeque` with `alignas(64)` cache-line padding separating `head_`, `tail_`, and read-only metadata to reduce false sharing across worker threads.
+* **Cache-Friendly Concurrency:** Per-worker mutex-guarded `BoundedWorkQueue` (`std::deque`) with `alignas(64)` cache-line padding and work-stealing via `pop_back`.
 * **Low-Overhead Hot Paths:** `thread_local` OpenSSL `EVP_MD_CTX` reuse, compile-time LUT hex encoding, `std::string_view` case-insensitive routing, fixed-point `int64_t` millitoken atomics, and `thread_local` log buffers.
 * **Redis-Backed Idempotency:** Atomic Redis `SET NX EX` backed by an 8-connection CAS-pooled `RedisConnectionPool`, with automatic fallback to a bounded local LRU cache if Redis is unreachable.
 * **Multi-Tenant Isolation:** Dedicated per-tenant `alignas(64)` token buckets (`std::shared_mutex` map) paired with a global system ceiling so a noisy tenant cannot starve others.

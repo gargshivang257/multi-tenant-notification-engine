@@ -98,7 +98,7 @@ if(NOT GTest_FOUND)
 endif()
 
 add_executable(engine_tests
-    tests/test_lockfree_deque.cpp
+    tests/test_work_queue.cpp
     tests/test_metrics.cpp
     tests/test_idempotency.cpp
     tests/test_rabbit_client.cpp
@@ -126,7 +126,7 @@ if(NOT benchmark_FOUND)
 endif()
 
 add_executable(engine_bench
-    bench/bench_lockfree_deque.cpp
+    bench/bench_work_queue.cpp
     bench/bench_rate_limiter.cpp
     bench/bench_idempotency.cpp
     bench/bench_routing.cpp

@@ -1,5 +1,6 @@
 #include <benchmark/benchmark.h>
-#include "worker/LockFreeDeque.hpp"
+#include "worker/WorkQueue.hpp"
+#include "gateway/NotificationPayload.hpp"
 #include <memory>
 
 namespace {
@@ -18,50 +19,39 @@ NotificationPayload MakeBenchPayload() {
 
 } // namespace
 
-static void BM_PushPopModulo(benchmark::State& state) {
-    LockFreeDeque deque(1024);
+static void BM_PushPopQueue(benchmark::State& state) {
+    BoundedWorkQueue<NotificationPayload> queue(1024);
     NotificationPayload payload = MakeBenchPayload();
 
     for (auto _ : state) {
-        deque.PushBack(payload);
-        auto out = deque.PopBack();
+        queue.TryPush(payload);
+        auto out = queue.TryPop();
         benchmark::DoNotOptimize(out);
     }
 }
-BENCHMARK(BM_PushPopModulo);
-
-static void BM_PeekFront(benchmark::State& state) {
-    LockFreeDeque deque(1024);
-    deque.PushBack(MakeBenchPayload());
-
-    for (auto _ : state) {
-        auto out = deque.PeekFront();
-        benchmark::DoNotOptimize(out);
-    }
-}
-BENCHMARK(BM_PeekFront);
+BENCHMARK(BM_PushPopQueue);
 
 static void BM_StealContention(benchmark::State& state) {
-    static std::unique_ptr<LockFreeDeque> shared_deque;
+    static std::unique_ptr<BoundedWorkQueue<NotificationPayload>> shared_queue;
     if (state.thread_index() == 0) {
-        shared_deque = std::make_unique<LockFreeDeque>(4096);
+        shared_queue = std::make_unique<BoundedWorkQueue<NotificationPayload>>(4096);
     }
 
     NotificationPayload payload = MakeBenchPayload();
     for (auto _ : state) {
         if (state.thread_index() == 0) {
-            if (!shared_deque->PushBack(payload)) {
-                auto out = shared_deque->PopBack();
+            if (!shared_queue->TryPush(payload)) {
+                auto out = shared_queue->TryPop();
                 benchmark::DoNotOptimize(out);
             }
         } else {
-            auto stolen = shared_deque->StealFront();
+            auto stolen = shared_queue->TrySteal();
             benchmark::DoNotOptimize(stolen);
         }
     }
 
     if (state.thread_index() == 0) {
-        shared_deque.reset();
+        shared_queue.reset();
     }
 }
 BENCHMARK(BM_StealContention)->Threads(4);

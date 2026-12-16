@@ -48,13 +48,11 @@ WorkerPool::WorkerPool(size_t total_threads,
     cb_registry_ = std::make_unique<CircuitBreakerRegistry>(config_.circuit_breaker);
     dlq_manager_ = std::make_unique<DlqManager>(&client_, config_.dlq_fallback_path);
 
-    local_caches_.reserve(total_threads_);
-    local_queue_mutexes_.reserve(total_threads_);
+    local_queues_.reserve(total_threads_);
     for (size_t i = 0; i < total_threads_; ++i) {
-        auto deque = std::make_unique<LockFreeDeque>(config_.deque_capacity);
-        total_capacity_ += deque->Capacity();
-        local_caches_.push_back(std::move(deque));
-        local_queue_mutexes_.push_back(std::make_unique<PaddedMutex>());
+        auto q = std::make_unique<BoundedWorkQueue<NotificationPayload>>(config_.deque_capacity);
+        total_capacity_ += q->Capacity();
+        local_queues_.push_back(std::move(q));
     }
 }
 
@@ -89,7 +87,7 @@ void WorkerPool::Start() {
         RetrySchedulerLoop(st);
     });
 
-    std::cout << "[WORKER POOL] Initialized Atomic Work-Stealing Pool. Critical: " << critical_count_
+    std::cout << "[WORKER POOL] Initialized Work-Stealing Pool. Critical: " << critical_count_
               << " | Dynamic Stealing: " << dynamic_count_ << "\n";
 }
 
@@ -112,9 +110,9 @@ void WorkerPool::Stop() {
     }
 }
 
-bool WorkerPool::AllLocalCachesEmpty() const noexcept {
-    for (const auto& deque : local_caches_) {
-        if (!deque->Empty()) {
+bool WorkerPool::AllLocalQueuesEmpty() const {
+    for (const auto& q : local_queues_) {
+        if (!q->Empty()) {
             return false;
         }
     }
@@ -127,16 +125,8 @@ bool WorkerPool::RetryQueuesEmpty() {
 }
 
 void WorkerPool::DrainRemainingToDlq() {
-    for (size_t i = 0; i < local_caches_.size(); ++i) {
-        while (true) {
-            std::optional<NotificationPayload> payload;
-            {
-                std::lock_guard<std::mutex> lock(local_queue_mutexes_[i]->mutex);
-                payload = local_caches_[i]->PopBack();
-            }
-            if (!payload) {
-                break;
-            }
+    for (auto& q : local_queues_) {
+        while (auto payload = q->TryPop()) {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
             dlq_manager_->RouteToDeadLetter(
                 *payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
@@ -174,7 +164,7 @@ void WorkerPool::GracefulShutdown(std::chrono::seconds drain_timeout) {
 
         const auto deadline = std::chrono::steady_clock::now() + drain_timeout;
         while (std::chrono::steady_clock::now() < deadline) {
-            if (AllLocalCachesEmpty() &&
+            if (AllLocalQueuesEmpty() &&
                 in_flight_count_.load(std::memory_order_acquire) == 0 &&
                 RetryQueuesEmpty()) {
                 break;
@@ -208,12 +198,7 @@ bool WorkerPool::EnqueuePayload(NotificationPayload payload, bool is_critical) {
     }
 
     std::string tenant_id = payload.tenant_id;
-    bool pushed = false;
-    {
-        std::lock_guard<std::mutex> lock(local_queue_mutexes_[target_worker]->mutex);
-        pushed = local_caches_[target_worker]->PushBack(std::move(payload));
-    }
-    if (!pushed) [[unlikely]] {
+    if (!local_queues_[target_worker]->TryPush(std::move(payload))) [[unlikely]] {
         MetricsEngine::Instance().IncrementBackpressureDrops(tenant_id);
         return false;
     }
@@ -357,11 +342,7 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
 
 void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id) {
     while (!stop_token.stop_requested()) {
-        std::optional<NotificationPayload> payload;
-        {
-            std::lock_guard<std::mutex> lock(local_queue_mutexes_[worker_id]->mutex);
-            payload = local_caches_[worker_id]->PopBack();
-        }
+        std::optional<NotificationPayload> payload = local_queues_[worker_id]->TryPop();
         if (payload) {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
         }
@@ -370,7 +351,7 @@ void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id
             payload = PopReadyRetry();
         }
 
-        if (!payload && accepting_.load(std::memory_order_relaxed)) {
+        if (!payload && accepting_.load(std::memory_order_acquire)) {
             auto network_payload = client_.ConsumeMessage("critical-priority");
             if (network_payload) [[likely]] {
                 payload = std::move(*network_payload);
@@ -395,11 +376,7 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
     thread_local std::string steal_log_buf;
 
     while (!stop_token.stop_requested()) {
-        std::optional<NotificationPayload> payload;
-        {
-            std::lock_guard<std::mutex> lock(local_queue_mutexes_[worker_id]->mutex);
-            payload = local_caches_[worker_id]->PopBack();
-        }
+        std::optional<NotificationPayload> payload = local_queues_[worker_id]->TryPop();
         if (payload) {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
         }
@@ -410,44 +387,37 @@ void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id)
 
         if (!payload) {
             auto now = std::chrono::steady_clock::now();
-            bool stole_any = false;
 
             for (size_t victim_id = 0; victim_id < critical_count_; ++victim_id) {
-                auto oldest_ts = local_caches_[victim_id]->PeekFrontTimestamp();
+                long long delta_t = 0;
+                payload = local_queues_[victim_id]->TryStealIf(
+                    [&](const NotificationPayload& oldest) {
+                        delta_t = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      now - oldest.enqueued_at)
+                                      .count();
+                        return delta_t > 10;
+                    });
 
-                if (oldest_ts) {
-                    auto delta_t = std::chrono::duration_cast<std::chrono::milliseconds>(now - *oldest_ts).count();
-
-                    if (delta_t > 10) [[unlikely]] {
-                        payload = local_caches_[victim_id]->StealFront();
-
-                        if (payload) [[likely]] {
-                            total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
-                            if (SafeLogger::Instance().IsEnabled()) {
-                                steal_log_buf.clear();
-                                steal_log_buf.append("[ATOMIC SCHEDULER] Dynamic Thread #");
-                                AppendNumber(steal_log_buf, worker_id);
-                                steal_log_buf.append(" STOLE aged message ");
-                                steal_log_buf.append(payload->message_id);
-                                steal_log_buf.append(" (Latency: ");
-                                AppendSignedNumber(steal_log_buf, delta_t);
-                                steal_log_buf.append("ms) from Thread #");
-                                AppendNumber(steal_log_buf, victim_id);
-                                SafeLogger::Instance().LogLine(steal_log_buf);
-                            }
-                            stole_any = true;
-                            break;
-                        }
+                if (payload) [[likely]] {
+                    total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+                    if (SafeLogger::Instance().IsEnabled()) {
+                        steal_log_buf.clear();
+                        steal_log_buf.append("[SCHEDULER] Dynamic Thread #");
+                        AppendNumber(steal_log_buf, worker_id);
+                        steal_log_buf.append(" STOLE aged message ");
+                        steal_log_buf.append(payload->message_id);
+                        steal_log_buf.append(" (Latency: ");
+                        AppendSignedNumber(steal_log_buf, delta_t);
+                        steal_log_buf.append("ms) from Thread #");
+                        AppendNumber(steal_log_buf, victim_id);
+                        SafeLogger::Instance().LogLine(steal_log_buf);
                     }
+                    break;
                 }
-            }
-
-            if (!stole_any) {
-                payload = std::nullopt;
             }
         }
 
-        if (!payload && accepting_.load(std::memory_order_relaxed)) {
+        if (!payload && accepting_.load(std::memory_order_acquire)) {
             auto network_payload = client_.ConsumeMessage("default-priority");
             if (network_payload) [[likely]] {
                 payload = std::move(*network_payload);
