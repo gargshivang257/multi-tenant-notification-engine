@@ -122,6 +122,12 @@ bool WorkerPool::RetryQueuesEmpty() {
     return retry_queue_.empty();
 }
 
+void WorkerPool::ConfirmTerminal(const NotificationPayload& payload) {
+    if (config_.idempotency_engine != nullptr && !payload.dedup_key.empty()) {
+        config_.idempotency_engine->Confirm(payload.dedup_key, config_.confirm_ttl);
+    }
+}
+
 void WorkerPool::DrainRemainingToDlq() {
     size_t drained_local = 0;
     for (auto& q : local_queues_) {
@@ -130,6 +136,7 @@ void WorkerPool::DrainRemainingToDlq() {
             ++drained_local;
             dlq_manager_->RouteToDeadLetter(
                 *payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+            ConfirmTerminal(*payload);
         }
     }
 
@@ -151,6 +158,7 @@ void WorkerPool::DrainRemainingToDlq() {
     for (const auto& payload : remaining_retries) {
         dlq_manager_->RouteToDeadLetter(
             payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+        ConfirmTerminal(payload);
     }
 }
 
@@ -280,6 +288,7 @@ void WorkerPool::RetrySchedulerLoop() {
                 if (!PushToAnyQueueAndNotify(payload, rr++)) {
                     dlq_manager_->RouteToDeadLetter(
                         payload, ErrorCategory::TRANSIENT_HTTP_5XX, "retry_queue_full");
+                    ConfirmTerminal(payload);
                 }
             }
             in_flight_count_.fetch_sub(batch_size, std::memory_order_release);
@@ -294,6 +303,7 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
             payload,
             ErrorCategory::INVALID_PAYLOAD,
             "Poison pill detected: retry_count >= MAX_RETRIES");
+        ConfirmTerminal(payload);
         return;
     }
 
@@ -307,6 +317,7 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
             payload,
             ErrorCategory::PROVIDER_DOWN,
             "Circuit breaker OPEN for route " + std::string(dynamic_route));
+        ConfirmTerminal(payload);
         return;
     }
 
@@ -314,6 +325,7 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
     bool delivered = provider_->Send(payload);
     if (delivered) [[likely]] {
         breaker->RecordSuccess();
+        ConfirmTerminal(payload);
 
         if (SafeLogger::Instance().IsEnabled()) {
             thread_local std::string log_buf;
@@ -343,6 +355,7 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
             retry_payload,
             ErrorCategory::TRANSIENT_HTTP_5XX,
             "Delivery failed and retries exhausted");
+        ConfirmTerminal(retry_payload);
         return;
     }
 

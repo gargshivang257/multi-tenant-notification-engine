@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <mutex>
@@ -16,6 +17,12 @@
 enum class RedisFallbackPolicy {
     FAIL_CLOSED,
     LOCAL_LRU
+};
+
+enum class ReserveResult {
+    RESERVED,
+    DUPLICATE,
+    UNAVAILABLE
 };
 
 class RedisConnectionPool {
@@ -48,8 +55,9 @@ private:
 class IdempotencyEngine {
 public:
     static constexpr size_t DEFAULT_LRU_CAPACITY = 100000;
+    static constexpr std::chrono::seconds DEFAULT_CONFIRM_TTL{86400};
 
-    explicit IdempotencyEngine(std::chrono::seconds entry_ttl,
+    explicit IdempotencyEngine(std::chrono::seconds reserve_ttl,
                                const std::string& redis_host = "127.0.0.1",
                                int redis_port = 6379,
                                RedisFallbackPolicy fallback_policy = RedisFallbackPolicy::FAIL_CLOSED,
@@ -63,15 +71,36 @@ public:
 
     std::string ComputeSha256(const std::string& input) const;
 
+    // Builds <tenant>:<idempotency_key> when idempotency_key is provided,
+    // or <tenant>:<recipient>:<template_id>:<body_hash> when omitted.
+    std::string BuildDedupKey(const NotificationPayload& payload) const;
+
+    // Lifecycle:
+    //   Reserve: SET <key> reserved NX EX <reserve_ttl>
+    //   Release: DEL <key>
+    //   Confirm: SET <key> done EX <confirm_ttl> (24h default, no NX)
+    ReserveResult Reserve(const std::string& dedup_key, const std::string& tenant_id);
+    void Release(const std::string& dedup_key);
+    void Confirm(const std::string& dedup_key,
+                 std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
+
+    // Compatibility helper delegating to Reserve(<tenant>:<key>, tenant_id).
     bool TryInsert(const std::string& key, const std::string& tenant_id);
 
     std::optional<std::string> GetCachedResponse(const std::string& key);
-
     void UpdateStatus(const std::string& key, const std::string& response_body);
 
     size_t LocalCacheSize() const;
+    bool HasRedisConnection() const noexcept { return redis_pool_.HasAnyConnection(); }
+    uint64_t RedisCommandCount() const noexcept {
+        return redis_command_count_.load(std::memory_order_relaxed);
+    }
 
-    // Test hook: intercepts Redis SET <key> PENDING NX EX <ttl>.
+    // Testing helpers for inspecting/cleaning real Redis state.
+    std::optional<std::string> GetValueForTesting(const std::string& key);
+    void DeleteKeyForTesting(const std::string& key);
+
+    // Test hook: intercepts Redis SET <key> reserved NX EX <ttl>.
     // Return true if SET NX EX succeeded ("OK"), false if key exists (NIL),
     // or std::nullopt if Redis is unavailable.
     using RedisSetNxExHook = std::function<std::optional<bool>(const std::string& composite_key, long long ttl_seconds)>;
@@ -83,17 +112,21 @@ private:
         std::chrono::steady_clock::time_point expires_at;
     };
 
-    bool TryInsertLocalLru(const std::string& composite_key);
+    bool TryInsertLocalLru(const std::string& composite_key, std::chrono::seconds entry_ttl);
+    void UpsertLocalLru(const std::string& composite_key, std::chrono::seconds entry_ttl);
+    void EraseLocalLru(const std::string& composite_key);
 
     RedisConnectionPool redis_pool_;
     mutable std::mutex lru_mutex_;
-    std::chrono::seconds ttl_;
+    std::chrono::seconds reserve_ttl_;
     RedisFallbackPolicy fallback_policy_;
     size_t lru_capacity_;
 
     std::list<LruEntry> lru_list_;
     std::unordered_map<std::string, std::list<LruEntry>::iterator> lru_map_;
+    std::atomic<bool> has_test_hook_{false};
     RedisSetNxExHook redis_test_hook_;
+    std::atomic<uint64_t> redis_command_count_{0};
 };
 
-#endif 
+#endif

@@ -59,6 +59,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 # Define the static engine core compilation library target
 add_library(gateway_lib STATIC
     src/gateway/IdempotencyEngine.cpp
+    src/gateway/NotificationGateway.cpp
     src/gateway/ShardedRateLimiter.cpp
     src/queue/RabbitClient.cpp
     src/worker/WorkerPool.cpp

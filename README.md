@@ -11,23 +11,25 @@ A high-throughput, fault-tolerant C++20 notification delivery engine built for m
 
 ```mermaid
 flowchart LR
-    A[Incoming Notification] --> B[Per-Tenant Rate Limiter<br/>alignas64 Token Buckets + Global Ceiling]
-    B -->|Throttled| X1[Drop / 429]
-    B -->|Allowed| C[Idempotency Engine<br/>SHA-256 + 8-Conn Redis Pool + LRU Fallback]
-    C -->|Duplicate| X2[Deduplicated]
-    C -->|Unique| D[Routing Agent<br/>string_view Inspection]
-    D --> E{Queue Depth < 80%?}
+    A[Incoming Notification] --> E{Queue Depth < 80%?}
     E -->|No| X3[Backpressure Shedding<br/>backpressure_drops_total]
-    E -->|Yes| F[Work-Stealing Deques<br/>alignas64 Ring Buffers]
+    E -->|Yes| B[Per-Tenant Rate Limiter<br/>alignas64 Token Buckets + Global Ceiling]
+    B -->|Throttled| X1[Drop / 429]
+    B -->|Allowed| C[Idempotency Reserve<br/>SET key reserved NX EX reserve_ttl]
+    C -->|Duplicate| X2[Deduplicated / 409]
+    C -->|Unique| F[Enqueue to BoundedWorkQueue<br/>Release DEL key on failure]
     F --> G[Worker Pool]
-    G --> H{Poison Pill?<br/>retry_count >= max}
+    G --> D[Routing Agent<br/>string_view Inspection]
+    D --> H{Poison Pill?<br/>retry_count >= max}
     H -->|Yes| DLQ[DLQ Manager<br/>DlqSanitizer + Queue / File Fallback]
     H -->|No| CB[Circuit Breaker<br/>CLOSED / OPEN / HALF_OPEN]
     CB -->|OPEN| DLQ
     CB -->|CLOSED / HALF_OPEN| P[Provider Adapter<br/>Send]
     P -->|Transient Failure| R[Non-Blocking Retry Scheduler<br/>Exponential Jittered Backoff]
     R --> F
+    P -->|Delivered| CF[Confirm Idempotency<br/>SET key done EX 86400]
     P -->|Retries Exhausted| DLQ
+    DLQ --> CF
     G -.-> M[MetricsEngine & TelemetryServer<br/>Prometheus /metrics]
 ```
 
@@ -85,7 +87,11 @@ Measured with **Google Benchmark** (`Release` build, 5 repetitions, median laten
 
 * **Cache-Friendly Concurrency:** Per-worker mutex-guarded `BoundedWorkQueue` (`std::deque`) with `alignas(64)` cache-line padding and work-stealing via `pop_back`.
 * **Low-Overhead Hot Paths:** `thread_local` OpenSSL `EVP_MD_CTX` reuse, compile-time LUT hex encoding, `std::string_view` case-insensitive routing, fixed-point `int64_t` millitoken atomics, and `thread_local` log buffers.
-* **Redis-Backed Idempotency:** Atomic Redis `SET NX EX` backed by an 8-connection CAS-pooled `RedisConnectionPool`, with automatic fallback to a bounded local LRU cache if Redis is unreachable.
+* **Redis-Backed Idempotency:** Strict ingress ordering (`Backpressure check → Per-tenant rate limit → Reserve → Enqueue`) with `tenant:<idempotency_key>` (fallback `tenant:recipient:template_id:body_hash`), `SET <key> reserved NX EX <reserve_ttl>` on reserve, `DEL <key>` release on enqueue failure, `SET <key> done EX 86400` on terminal outcome (delivered or dead-lettered), startup validation (`reserve_ttl > max_message_age + max_attempt_timeout`), and optional local LRU fallback.
+* **Delivery & Idempotency Semantics:**
+  * Duplicate retries still consume rate-limit tokens in this ingress order (`Backpressure → Rate Limit → Reserve → Enqueue`).
+  * Duplicate suppression during an in-flight crash window is bounded by `reserve_ttl`.
+  * Delivery is **at-least-once** across crashes (a crash after provider delivery but before `Confirm` leaves the key `reserved`, allowing a duplicate retry after `reserve_ttl` expires).
 * **Multi-Tenant Isolation:** Dedicated per-tenant `alignas(64)` token buckets (`std::shared_mutex` map) paired with a global system ceiling so a noisy tenant cannot starve others.
 * **Fault Tolerance & Graceful Shutdown:** Per-(provider, channel) `CircuitBreaker`, poison-pill detection, non-blocking delayed retry scheduler with jittered backoff, sanitized `DlqManager` (queue client + append-only fallback), 80% queue-depth backpressure shedding, and `SIGINT`/`SIGTERM` in-flight draining.
 * **Hardened Observability:** Prometheus `/metrics` endpoint with `select()`-based non-blocking accept loops, 5s `SO_RCVTIMEO`/`SO_SNDTIMEO` socket timeouts, and strict path validation.

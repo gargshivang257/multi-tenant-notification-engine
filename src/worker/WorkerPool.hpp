@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "gateway/IdempotencyEngine.hpp"
 #include "gateway/NotificationPayload.hpp"
 #include "providers/CircuitBreaker.hpp"
 #include "providers/NotificationProvider.hpp"
@@ -28,6 +29,8 @@ struct WorkerPoolConfig {
     CircuitBreakerConfig circuit_breaker{};
     std::string dlq_fallback_path{};
     size_t deque_capacity{1024};
+    IdempotencyEngine* idempotency_engine{nullptr};
+    std::chrono::seconds confirm_ttl{86400};
 };
 
 class WorkerPool {
@@ -56,6 +59,13 @@ public:
         return total_queue_depth_.load(std::memory_order_relaxed);
     }
     size_t GetTotalCapacity() const noexcept { return total_capacity_; }
+    bool IsBackpressured() const noexcept {
+        if (!accepting_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        const size_t current_depth = total_queue_depth_.load(std::memory_order_relaxed);
+        return (current_depth * 10 > total_capacity_ * 8);
+    }
 
 private:
     struct DelayedRetryItem {
@@ -70,6 +80,7 @@ private:
     void WorkerLoop(size_t worker_id);
     void RetrySchedulerLoop();
     void ProcessPayload(const NotificationPayload& payload, size_t worker_id);
+    void ConfirmTerminal(const NotificationPayload& payload);
     void ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay);
     bool PushToAnyQueueAndNotify(NotificationPayload payload, size_t preferred_start);
     bool AllLocalQueuesEmpty() const;

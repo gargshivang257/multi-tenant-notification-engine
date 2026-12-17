@@ -106,13 +106,13 @@ void RedisConnectionPool::Release(int index) noexcept {
     slots_[static_cast<size_t>(index)].in_use.store(false, std::memory_order_release);
 }
 
-IdempotencyEngine::IdempotencyEngine(std::chrono::seconds entry_ttl,
+IdempotencyEngine::IdempotencyEngine(std::chrono::seconds reserve_ttl,
                                      const std::string& redis_host,
                                      int redis_port,
                                      RedisFallbackPolicy fallback_policy,
                                      size_t lru_capacity)
     : redis_pool_(redis_host, redis_port),
-      ttl_(entry_ttl),
+      reserve_ttl_(reserve_ttl),
       fallback_policy_(fallback_policy),
       lru_capacity_(lru_capacity) {}
 
@@ -144,7 +144,32 @@ std::string IdempotencyEngine::ComputeSha256(const std::string& input) const {
     return hex;
 }
 
-bool IdempotencyEngine::TryInsertLocalLru(const std::string& composite_key) {
+std::string IdempotencyEngine::BuildDedupKey(const NotificationPayload& payload) const {
+    if (!payload.idempotency_key.empty()) {
+        std::string key;
+        key.reserve(payload.tenant_id.size() + 1 + payload.idempotency_key.size());
+        key.append(payload.tenant_id);
+        key.push_back(':');
+        key.append(payload.idempotency_key);
+        return key;
+    }
+
+    std::string body_hash = ComputeSha256(payload.body);
+    std::string key;
+    key.reserve(payload.tenant_id.size() + payload.recipient.size() +
+                payload.template_id.size() + body_hash.size() + 3);
+    key.append(payload.tenant_id);
+    key.push_back(':');
+    key.append(payload.recipient);
+    key.push_back(':');
+    key.append(payload.template_id);
+    key.push_back(':');
+    key.append(body_hash);
+    return key;
+}
+
+bool IdempotencyEngine::TryInsertLocalLru(const std::string& composite_key,
+                                          std::chrono::seconds entry_ttl) {
     if (lru_capacity_ == 0) [[unlikely]] {
         return false;
     }
@@ -168,39 +193,79 @@ bool IdempotencyEngine::TryInsertLocalLru(const std::string& composite_key) {
         lru_list_.pop_back();
     }
 
-    lru_list_.push_front(LruEntry{composite_key, now + ttl_});
+    lru_list_.push_front(LruEntry{composite_key, now + entry_ttl});
     lru_map_[composite_key] = lru_list_.begin();
     return true;
 }
 
-bool IdempotencyEngine::TryInsert(const std::string& key, const std::string& tenant_id) {
-    std::string composite_key;
-    composite_key.reserve(13 + tenant_id.size() + key.size());
-    composite_key.append("idempotency:");
-    composite_key.append(tenant_id);
-    composite_key.push_back(':');
-    composite_key.append(key);
+void IdempotencyEngine::UpsertLocalLru(const std::string& composite_key,
+                                       std::chrono::seconds entry_ttl) {
+    if (lru_capacity_ == 0) {
+        return;
+    }
 
-    const long long ttl_seconds = static_cast<long long>(ttl_.count());
+    std::lock_guard<std::mutex> lock(lru_mutex_);
+    auto now = std::chrono::steady_clock::now();
+    auto it = lru_map_.find(composite_key);
+    if (it != lru_map_.end()) {
+        it->second->expires_at = now + entry_ttl;
+        lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+        return;
+    }
 
-    if (redis_test_hook_) {
-        std::optional<bool> hook_res = redis_test_hook_(composite_key, ttl_seconds);
-        if (hook_res.has_value()) [[likely]] {
-            return *hook_res;
+    if (lru_list_.size() >= lru_capacity_) {
+        const std::string& oldest_key = lru_list_.back().key;
+        lru_map_.erase(oldest_key);
+        lru_list_.pop_back();
+    }
+
+    lru_list_.push_front(LruEntry{composite_key, now + entry_ttl});
+    lru_map_[composite_key] = lru_list_.begin();
+}
+
+void IdempotencyEngine::EraseLocalLru(const std::string& composite_key) {
+    std::lock_guard<std::mutex> lock(lru_mutex_);
+    auto it = lru_map_.find(composite_key);
+    if (it != lru_map_.end()) {
+        lru_list_.erase(it->second);
+        lru_map_.erase(it);
+    }
+}
+
+ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
+                                         const std::string& tenant_id) {
+    const long long ttl_seconds = static_cast<long long>(reserve_ttl_.count());
+
+    if (has_test_hook_.load(std::memory_order_acquire)) {
+        RedisSetNxExHook hook_copy;
+        {
+            std::lock_guard<std::mutex> lock(lru_mutex_);
+            hook_copy = redis_test_hook_;
         }
-        MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
-        if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
-            return TryInsertLocalLru(composite_key);
+        if (hook_copy) {
+            redis_command_count_.fetch_add(1, std::memory_order_relaxed);
+            std::optional<bool> hook_res = hook_copy(dedup_key, ttl_seconds);
+            if (hook_res.has_value()) [[likely]] {
+                return *hook_res ? ReserveResult::RESERVED : ReserveResult::DUPLICATE;
+            }
+            MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
+            if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
+                return TryInsertLocalLru(dedup_key, reserve_ttl_)
+                           ? ReserveResult::RESERVED
+                           : ReserveResult::DUPLICATE;
+            }
+            return ReserveResult::UNAVAILABLE;
         }
-        return false;
     }
 
     if (!redis_pool_.HasAnyConnection()) [[unlikely]] {
         MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
         if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
-            return TryInsertLocalLru(composite_key);
+            return TryInsertLocalLru(dedup_key, reserve_ttl_)
+                       ? ReserveResult::RESERVED
+                       : ReserveResult::DUPLICATE;
         }
-        return false;
+        return ReserveResult::UNAVAILABLE;
     }
 
     ScopedPoolSlot scoped_conn(redis_pool_);
@@ -208,33 +273,93 @@ bool IdempotencyEngine::TryInsert(const std::string& key, const std::string& ten
     if (ctx == nullptr) [[unlikely]] {
         MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
         if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
-            return TryInsertLocalLru(composite_key);
+            return TryInsertLocalLru(dedup_key, reserve_ttl_)
+                       ? ReserveResult::RESERVED
+                       : ReserveResult::DUPLICATE;
         }
-        return false;
+        return ReserveResult::UNAVAILABLE;
     }
 
+    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     redisReply* reply = static_cast<redisReply*>(redisCommand(
-        ctx, "SET %s PENDING NX EX %lld", composite_key.c_str(), ttl_seconds));
+        ctx, "SET %s reserved NX EX %lld", dedup_key.c_str(), ttl_seconds));
 
     if (reply == nullptr || reply->type == REDIS_REPLY_ERROR) [[unlikely]] {
-        SafeLogger::Instance().LogLine("[REDIS KERNEL] Command error tracking state instance context.");
+        SafeLogger::Instance().LogLine("[REDIS KERNEL] Command error during Reserve.");
         if (reply != nullptr) {
             freeReplyObject(reply);
         }
         MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
         if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
-            return TryInsertLocalLru(composite_key);
+            return TryInsertLocalLru(dedup_key, reserve_ttl_)
+                       ? ReserveResult::RESERVED
+                       : ReserveResult::DUPLICATE;
         }
-        return false;
+        return ReserveResult::UNAVAILABLE;
     }
 
-    bool inserted = false;
-    if (reply->type == REDIS_REPLY_STATUS && reply->str != nullptr && std::strcmp(reply->str, "OK") == 0) [[likely]] {
-        inserted = true;
+    bool reserved = false;
+    if (reply->type == REDIS_REPLY_STATUS && reply->str != nullptr &&
+        std::strcmp(reply->str, "OK") == 0) [[likely]] {
+        reserved = true;
     }
-    // REDIS_REPLY_NIL means key already exists -> inserted remains false
     freeReplyObject(reply);
-    return inserted;
+    return reserved ? ReserveResult::RESERVED : ReserveResult::DUPLICATE;
+}
+
+void IdempotencyEngine::Release(const std::string& dedup_key) {
+    EraseLocalLru(dedup_key);
+
+    if (!redis_pool_.HasAnyConnection()) {
+        return;
+    }
+
+    ScopedPoolSlot scoped_conn(redis_pool_);
+    redisContext* ctx = scoped_conn.Context();
+    if (ctx == nullptr) {
+        return;
+    }
+
+    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommand(ctx, "DEL %s", dedup_key.c_str()));
+    if (reply != nullptr) {
+        freeReplyObject(reply);
+    }
+}
+
+void IdempotencyEngine::Confirm(const std::string& dedup_key,
+                                std::chrono::seconds confirm_ttl) {
+    if (fallback_policy_ == RedisFallbackPolicy::LOCAL_LRU) {
+        UpsertLocalLru(dedup_key, confirm_ttl);
+    }
+
+    if (!redis_pool_.HasAnyConnection()) {
+        return;
+    }
+
+    ScopedPoolSlot scoped_conn(redis_pool_);
+    redisContext* ctx = scoped_conn.Context();
+    if (ctx == nullptr) {
+        return;
+    }
+
+    const long long confirm_seconds = static_cast<long long>(confirm_ttl.count());
+    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommand(ctx, "SET %s done EX %lld", dedup_key.c_str(), confirm_seconds));
+    if (reply != nullptr) {
+        freeReplyObject(reply);
+    }
+}
+
+bool IdempotencyEngine::TryInsert(const std::string& key, const std::string& tenant_id) {
+    std::string composite_key;
+    composite_key.reserve(tenant_id.size() + 1 + key.size());
+    composite_key.append(tenant_id);
+    composite_key.push_back(':');
+    composite_key.append(key);
+    return Reserve(composite_key, tenant_id) == ReserveResult::RESERVED;
 }
 
 std::optional<std::string> IdempotencyEngine::GetCachedResponse(const std::string& key) {
@@ -253,7 +378,7 @@ void IdempotencyEngine::UpdateStatus(const std::string& key, const std::string& 
         return;
     }
 
-    // Updates state data directly inside the global remote memory footprint
+    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     redisReply* reply = static_cast<redisReply*>(
         redisCommand(ctx, "SET %s %s KEEPTTL", key.c_str(), response_body.c_str()));
     if (reply != nullptr) {
@@ -266,7 +391,52 @@ size_t IdempotencyEngine::LocalCacheSize() const {
     return lru_map_.size();
 }
 
+std::optional<std::string> IdempotencyEngine::GetValueForTesting(const std::string& key) {
+    if (!redis_pool_.HasAnyConnection()) {
+        return std::nullopt;
+    }
+
+    ScopedPoolSlot scoped_conn(redis_pool_);
+    redisContext* ctx = scoped_conn.Context();
+    if (ctx == nullptr) {
+        return std::nullopt;
+    }
+
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommand(ctx, "GET %s", key.c_str()));
+    if (reply == nullptr) {
+        return std::nullopt;
+    }
+
+    std::optional<std::string> result;
+    if (reply->type == REDIS_REPLY_STRING && reply->str != nullptr) {
+        result = std::string(reply->str, reply->len);
+    }
+    freeReplyObject(reply);
+    return result;
+}
+
+void IdempotencyEngine::DeleteKeyForTesting(const std::string& key) {
+    EraseLocalLru(key);
+    if (!redis_pool_.HasAnyConnection()) {
+        return;
+    }
+
+    ScopedPoolSlot scoped_conn(redis_pool_);
+    redisContext* ctx = scoped_conn.Context();
+    if (ctx == nullptr) {
+        return;
+    }
+
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommand(ctx, "DEL %s", key.c_str()));
+    if (reply != nullptr) {
+        freeReplyObject(reply);
+    }
+}
+
 void IdempotencyEngine::SetRedisHookForTesting(RedisSetNxExHook hook) {
     std::lock_guard<std::mutex> lock(lru_mutex_);
     redis_test_hook_ = std::move(hook);
+    has_test_hook_.store(static_cast<bool>(redis_test_hook_), std::memory_order_release);
 }
