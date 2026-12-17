@@ -1,6 +1,7 @@
 #ifndef METRICS_ENGINE_HPP
 #define METRICS_ENGINE_HPP
 
+#include <array>
 #include <string>
 #include <atomic>
 #include <unordered_map>
@@ -14,6 +15,10 @@
 class MetricsEngine {
 public:
     static constexpr size_t MAX_TENANTS = 1024;
+    static constexpr std::array<double, 14> LATENCY_BUCKET_BOUNDS{
+        0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05,
+        0.1,    0.25,   0.5,   1.0,   2.5,  5.0,   10.0
+    };
 
     struct alignas(64) TenantCounters {
         std::atomic<uint64_t> success{0};
@@ -147,10 +152,34 @@ public:
     }
 
     void UpdateQueueDepth(int64_t current_depth) {
-        queue_depth_current_.store(current_depth, std::memory_order_relaxed);
+        queue_depth_.store(current_depth, std::memory_order_relaxed);
+    }
+
+    void IncrementQueueDepth() {
+        queue_depth_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void DecrementQueueDepth() {
+        queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    int64_t GetQueueDepth() const {
+        return queue_depth_.load(std::memory_order_relaxed);
     }
 
     void RecordDeliveryLatency(double seconds) {
+        if (seconds < 0.0) {
+            seconds = 0.0;
+        }
+        size_t bucket_idx = LATENCY_BUCKET_BOUNDS.size();
+        for (size_t i = 0; i < LATENCY_BUCKET_BOUNDS.size(); ++i) {
+            if (seconds <= LATENCY_BUCKET_BOUNDS[i]) {
+                bucket_idx = i;
+                break;
+            }
+        }
+        latency_buckets_[bucket_idx].fetch_add(1, std::memory_order_relaxed);
+
         double current_total = total_latency_accumulated_.load(std::memory_order_relaxed);
         while (!total_latency_accumulated_.compare_exchange_weak(
             current_total, current_total + seconds,
@@ -222,16 +251,19 @@ public:
             std::unique_lock<std::shared_mutex> lock(dlq_mutex_);
             dlq_metrics_.clear();
         }
-        queue_depth_current_.store(0, std::memory_order_relaxed);
+        queue_depth_.store(0, std::memory_order_relaxed);
         total_latency_accumulated_.store(0.0, std::memory_order_relaxed);
         latency_sample_count_.store(0, std::memory_order_relaxed);
+        for (auto& bucket : latency_buckets_) {
+            bucket.store(0, std::memory_order_relaxed);
+        }
         redis_down_total_.store(0, std::memory_order_relaxed);
         redis_fallback_active_.store(0, std::memory_order_relaxed);
     }
 
     void DumpMetricsReport() {
         std::cout << "\n=== PRODUCTION METRICS MATRIX SYSTEM REPORT ===\n";
-        std::cout << "queue_depth_current: " << queue_depth_current_.load() << "\n";
+        std::cout << "queue_depth: " << queue_depth_.load() << "\n";
         std::cout << "notification_idempotency_redis_down_total: " << redis_down_total_.load() << "\n";
         std::cout << "redis_fallback_active: " << redis_fallback_active_.load() << "\n";
 
@@ -259,15 +291,24 @@ public:
     std::string GeneratePrometheusFormat() {
         std::stringstream ss;
 
-        ss << "# HELP queue_depth_current Current number of backlogged messages in engine storage.\n"
-           << "# TYPE queue_depth_current gauge\n"
-           << "queue_depth_current " << queue_depth_current_.load(std::memory_order_relaxed) << "\n\n";
+        ss << "# HELP queue_depth Current number of queued messages in engine worker pools.\n"
+           << "# TYPE queue_depth gauge\n"
+           << "queue_depth " << queue_depth_.load(std::memory_order_relaxed) << "\n\n";
 
-        double avg_latency = GetAverageDeliveryLatency();
+        ss << "# HELP notification_delivery_latency_seconds Dispatch latency from enqueue to provider completion in seconds.\n"
+           << "# TYPE notification_delivery_latency_seconds histogram\n";
 
-        ss << "# HELP notification_delivery_latency_seconds Average system delivery time metrics.\n"
-           << "# TYPE notification_delivery_latency_seconds gauge\n"
-           << "notification_delivery_latency_seconds " << avg_latency << "\n\n";
+        uint64_t cumulative_count = 0;
+        for (size_t i = 0; i < LATENCY_BUCKET_BOUNDS.size(); ++i) {
+            cumulative_count += latency_buckets_[i].load(std::memory_order_relaxed);
+            ss << "notification_delivery_latency_seconds_bucket{le=\"" << LATENCY_BUCKET_BOUNDS[i] << "\"} "
+               << cumulative_count << "\n";
+        }
+        cumulative_count += latency_buckets_[LATENCY_BUCKET_BOUNDS.size()].load(std::memory_order_relaxed);
+        ss << "notification_delivery_latency_seconds_bucket{le=\"+Inf\"} " << cumulative_count << "\n"
+           << "notification_delivery_latency_seconds_sum "
+           << total_latency_accumulated_.load(std::memory_order_relaxed) << "\n"
+           << "notification_delivery_latency_seconds_count " << cumulative_count << "\n\n";
 
         ss << "# HELP notification_idempotency_redis_down_total Total requests rejected or fallen back due to Redis unavailability.\n"
            << "# TYPE notification_idempotency_redis_down_total counter\n"
@@ -362,9 +403,10 @@ private:
     mutable std::shared_mutex dlq_mutex_;
     std::unordered_map<std::string, std::unique_ptr<DlqMetric>> dlq_metrics_;
 
-    std::atomic<int64_t> queue_depth_current_{0};
+    std::atomic<int64_t> queue_depth_{0};
     std::atomic<double> total_latency_accumulated_{0.0};
     std::atomic<uint64_t> latency_sample_count_{0};
+    std::array<std::atomic<uint64_t>, LATENCY_BUCKET_BOUNDS.size() + 1> latency_buckets_{};
     std::atomic<uint64_t> redis_down_total_{0};
     std::atomic<int> redis_fallback_active_{0};
 };

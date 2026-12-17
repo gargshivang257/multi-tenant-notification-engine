@@ -367,5 +367,14 @@ TEST(WorkerPoolWakeupLatencyTest, IdleSingleWorkerP50Under100Us) {
               << " p95=" << p95_us << " us"
               << " p99=" << p99_us << " us\n";
 
-    EXPECT_LT(p50_us, 100.0);
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || \
+    __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+    constexpr double kMaxP50WakeupLatencyUs = 500.0;
+#else
+    constexpr double kMaxP50WakeupLatencyUs = 100.0;
+#endif
+    EXPECT_LT(p50_us, kMaxP50WakeupLatencyUs);
 }

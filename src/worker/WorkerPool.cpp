@@ -205,6 +205,7 @@ void WorkerPool::DrainRemainingToDlq() {
     for (auto& q : local_queues_) {
         while (auto payload = q->TryPop()) {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+            MetricsEngine::Instance().DecrementQueueDepth();
             ++drained_local;
             DeadLetterAndConfirm(
                 *payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
@@ -256,6 +257,12 @@ bool WorkerPool::EnqueuePayload(NotificationPayload payload, bool is_critical) {
         target_worker = critical_count_ + (rr % dynamic_count_);
     }
 
+    const auto enqueue_now = std::chrono::steady_clock::now();
+    if (payload.enqueued_at == std::chrono::steady_clock::time_point{}) {
+        payload.enqueued_at = enqueue_now;
+    }
+    payload.dispatch_enqueued_at = enqueue_now;
+
     std::string tenant_id = payload.tenant_id;
     // Producer path: push under worker.mutex, release it, then update pending_ under cv_mutex_.
     if (!local_queues_[target_worker]->TryPush(std::move(payload))) [[unlikely]] {
@@ -264,6 +271,7 @@ bool WorkerPool::EnqueuePayload(NotificationPayload payload, bool is_critical) {
     }
 
     total_queue_depth_.fetch_add(1, std::memory_order_relaxed);
+    MetricsEngine::Instance().IncrementQueueDepth();
     {
         std::lock_guard<std::mutex> lk(cv_mutex_);
         ++pending_;
@@ -277,6 +285,7 @@ bool WorkerPool::PushToAnyQueueAndNotify(NotificationPayload payload, size_t pre
         size_t target = (preferred_start + offset) % total_threads_;
         if (local_queues_[target]->TryPush(payload)) {
             total_queue_depth_.fetch_add(1, std::memory_order_relaxed);
+            MetricsEngine::Instance().IncrementQueueDepth();
             {
                 std::lock_guard<std::mutex> lk(cv_mutex_);
                 ++pending_;
@@ -294,7 +303,9 @@ bool WorkerPool::EnqueueReplayPayload(NotificationPayload payload, bool is_criti
     }
 
     payload.retry_count = 0;
-    payload.enqueued_at = std::chrono::steady_clock::now();
+    const auto enqueue_now = std::chrono::steady_clock::now();
+    payload.enqueued_at = enqueue_now;
+    payload.dispatch_enqueued_at = enqueue_now;
     if (config_.idempotency_engine != nullptr && payload.dedup_key.empty() &&
         !payload.idempotency_key.empty()) {
         payload.dedup_key = config_.idempotency_engine->BuildDedupKey(payload);
@@ -434,9 +445,9 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
         return;
     }
 
-    constexpr double mock_current_sms_latency = 0.142;
+    const double observed_latency = MetricsEngine::Instance().GetAverageDeliveryLatency();
     std::string_view dynamic_route =
-        RoutingAgent::Instance().DetermineOptimalRoute(payload, mock_current_sms_latency);
+        RoutingAgent::Instance().DetermineOptimalRoute(payload, observed_latency);
 
     auto target_provider = ResolveProvider(payload);
 
@@ -458,6 +469,13 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
     // Real downstream send attempt
     bool delivered = target_provider->Send(payload);
     if (delivered) [[likely]] {
+        const auto enqueue_ts =
+            (payload.dispatch_enqueued_at != std::chrono::steady_clock::time_point{})
+                ? payload.dispatch_enqueued_at
+                : payload.enqueued_at;
+        const double dispatch_latency_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - enqueue_ts).count();
+        MetricsEngine::Instance().RecordDeliveryLatency(dispatch_latency_s);
         breaker->RecordSuccess();
         ConfirmTerminal(payload);
 
@@ -547,6 +565,7 @@ void WorkerPool::WorkerLoop(size_t worker_id) {
         }
 
         total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+        MetricsEngine::Instance().DecrementQueueDepth();
         in_flight_count_.fetch_add(1, std::memory_order_acq_rel);
         ProcessPayload(*payload, worker_id);
         in_flight_count_.fetch_sub(1, std::memory_order_release);

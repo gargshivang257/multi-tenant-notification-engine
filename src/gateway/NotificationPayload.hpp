@@ -25,6 +25,7 @@ struct NotificationPayload {
     std::string template_id{};
     std::string dedup_key{};
     std::string provider_name{};
+    std::chrono::steady_clock::time_point dispatch_enqueued_at{};
 };
 
 struct CacheEntry {

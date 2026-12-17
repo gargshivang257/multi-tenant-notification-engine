@@ -4,6 +4,7 @@
 #include "gateway/NotificationGateway.hpp"
 #include "gateway/ShardedRateLimiter.hpp"
 #include "gateway/TelemetryServer.hpp"
+#include "providers/MockProvider.hpp"
 #include "worker/DlqSanitizer.hpp"
 #include "worker/RetryJitter.hpp"
 #include "worker/WorkerPool.hpp"
@@ -78,7 +79,8 @@ int main(int argc, char* argv[]) {
     SafeLogger::Instance().LogLine("=== STARTING HIGH-THROUGHPUT MULTI-TENANT NOTIFICATION ENGINE CORE RUNTIME ===\n");
 
     ShardedRateLimiter rate_limiter(100.0, 0.25);
-    WorkerPool worker_pool(10, nullptr, wp_cfg);
+    auto mock_provider = std::make_shared<MockProvider>(false, 5.0, 3.0);
+    WorkerPool worker_pool(10, std::move(mock_provider), wp_cfg);
     worker_pool.Start();
 
     NotificationGateway gateway(gateway_cfg, idempotency_engine, rate_limiter, worker_pool);
@@ -141,8 +143,6 @@ int main(int argc, char* argv[]) {
                                        std::to_string(wait_time.count()) + "ms");
     }
 
-    MetricsEngine::Instance().UpdateQueueDepth(0);
-    MetricsEngine::Instance().RecordDeliveryLatency(0.042);
     MetricsEngine::Instance().DumpMetricsReport();
 
     SafeLogger::Instance().LogLine("\n[PROMETHEUS TELEMETRY] HTTP Exporter live on http://localhost:8080/metrics");
