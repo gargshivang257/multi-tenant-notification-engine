@@ -5,18 +5,23 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <list>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <hiredis/hiredis.h>
 
 enum class RedisFallbackPolicy {
-    FAIL_CLOSED,
-    LOCAL_LRU
+    FailClosed,
+    FailOpenLRU,
+    // Compatibility aliases
+    FAIL_CLOSED = FailClosed,
+    LOCAL_LRU = FailOpenLRU
 };
 
 enum class ReserveResult {
@@ -25,21 +30,39 @@ enum class ReserveResult {
     UNAVAILABLE
 };
 
+struct RedisReconnectConfig {
+    std::chrono::milliseconds connect_timeout{200};
+    std::chrono::milliseconds base_backoff{50};
+    std::chrono::milliseconds max_backoff{2000};
+    std::chrono::milliseconds ping_interval{250};
+};
+
 class RedisConnectionPool {
 public:
     static constexpr size_t POOL_SIZE = 8;
 
-    RedisConnectionPool(const std::string& host, int port);
+    RedisConnectionPool(const std::string& host,
+                        int port,
+                        RedisReconnectConfig reconnect_cfg = {},
+                        bool report_fallback_metric = false);
     ~RedisConnectionPool();
 
     RedisConnectionPool(const RedisConnectionPool&) = delete;
     RedisConnectionPool& operator=(const RedisConnectionPool&) = delete;
 
-    // Atomic CAS acquisition of a pooled redisContext*; returns -1 if none available.
+    // Atomic CAS acquisition of a pooled, connected slot; returns -1 if none available.
     int Acquire() noexcept;
     void Release(int index) noexcept;
     redisContext* Get(int index) const noexcept { return slots_[index].ctx; }
-    bool HasAnyConnection() const noexcept { return connected_count_ > 0; }
+
+    // Resets a failed slot handle and triggers exponential-backoff + jitter reconnection.
+    void InvalidateAndMarkUnhealthy(int index);
+    void MarkUnhealthy();
+
+    bool HasAnyConnection() const noexcept;
+    bool IsHealthy() const noexcept {
+        return healthy_.load(std::memory_order_acquire);
+    }
 
 private:
     struct alignas(64) PooledSlot {
@@ -47,9 +70,26 @@ private:
         std::atomic<bool> in_use{false};
     };
 
+    int AcquireSlotForMaintenance() noexcept;
+    bool TryConnectSlot(size_t index, bool verify_ping);
+    void FreeSlot(size_t index) noexcept;
+    void ReconnectAllSlots();
+    void SetHealthy(bool healthy);
+    void HealthMonitorLoop(std::stop_token stop_token);
+
+    std::string host_;
+    int port_;
+    RedisReconnectConfig reconnect_cfg_;
+    bool report_fallback_metric_;
+
     std::array<PooledSlot, POOL_SIZE> slots_;
     std::atomic<size_t> next_hint_{0};
-    size_t connected_count_{0};
+    std::atomic<bool> healthy_{false};
+
+    std::mutex health_mutex_;
+    std::condition_variable_any health_cv_;
+    bool reconnect_requested_{false};
+    std::jthread health_thread_;
 };
 
 class IdempotencyEngine {
@@ -60,8 +100,9 @@ public:
     explicit IdempotencyEngine(std::chrono::seconds reserve_ttl,
                                const std::string& redis_host = "127.0.0.1",
                                int redis_port = 6379,
-                               RedisFallbackPolicy fallback_policy = RedisFallbackPolicy::FAIL_CLOSED,
-                               size_t lru_capacity = DEFAULT_LRU_CAPACITY);
+                               RedisFallbackPolicy fallback_policy = RedisFallbackPolicy::FailClosed,
+                               size_t lru_capacity = DEFAULT_LRU_CAPACITY,
+                               RedisReconnectConfig reconnect_cfg = {});
     ~IdempotencyEngine() = default;
 
     IdempotencyEngine(const IdempotencyEngine&) = delete;
@@ -92,6 +133,8 @@ public:
 
     size_t LocalCacheSize() const;
     bool HasRedisConnection() const noexcept { return redis_pool_.HasAnyConnection(); }
+    bool IsRedisHealthy() const noexcept { return redis_pool_.IsHealthy(); }
+    RedisFallbackPolicy FallbackPolicy() const noexcept { return fallback_policy_; }
     uint64_t RedisCommandCount() const noexcept {
         return redis_command_count_.load(std::memory_order_relaxed);
     }
@@ -107,14 +150,21 @@ public:
     void SetRedisHookForTesting(RedisSetNxExHook hook);
 
 private:
+    enum class LruState {
+        RESERVED,
+        DONE
+    };
+
     struct LruEntry {
         std::string key;
+        LruState state{LruState::RESERVED};
         std::chrono::steady_clock::time_point expires_at;
     };
 
-    bool TryInsertLocalLru(const std::string& composite_key, std::chrono::seconds entry_ttl);
-    void UpsertLocalLru(const std::string& composite_key, std::chrono::seconds entry_ttl);
+    bool TryReserveLocalLru(const std::string& composite_key, std::chrono::seconds entry_ttl);
+    void ConfirmLocalLru(const std::string& composite_key, std::chrono::seconds confirm_ttl);
     void EraseLocalLru(const std::string& composite_key);
+    ReserveResult HandleRedisUnavailable(const std::string& dedup_key, const std::string& tenant_id);
 
     RedisConnectionPool redis_pool_;
     mutable std::mutex lru_mutex_;

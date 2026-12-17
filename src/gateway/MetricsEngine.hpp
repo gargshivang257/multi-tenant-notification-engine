@@ -177,6 +177,14 @@ public:
         return redis_down_total_.load(std::memory_order_relaxed);
     }
 
+    void SetRedisFallbackActive(bool active) noexcept {
+        redis_fallback_active_.store(active ? 1 : 0, std::memory_order_relaxed);
+    }
+
+    int GetRedisFallbackActive() const noexcept {
+        return redis_fallback_active_.load(std::memory_order_relaxed);
+    }
+
     uint64_t GetLatencySampleCount() const {
         return latency_sample_count_.load(std::memory_order_relaxed);
     }
@@ -218,12 +226,14 @@ public:
         total_latency_accumulated_.store(0.0, std::memory_order_relaxed);
         latency_sample_count_.store(0, std::memory_order_relaxed);
         redis_down_total_.store(0, std::memory_order_relaxed);
+        redis_fallback_active_.store(0, std::memory_order_relaxed);
     }
 
     void DumpMetricsReport() {
         std::cout << "\n=== PRODUCTION METRICS MATRIX SYSTEM REPORT ===\n";
         std::cout << "queue_depth_current: " << queue_depth_current_.load() << "\n";
         std::cout << "notification_idempotency_redis_down_total: " << redis_down_total_.load() << "\n";
+        std::cout << "redis_fallback_active: " << redis_fallback_active_.load() << "\n";
 
         {
             std::shared_lock<std::shared_mutex> lock(tenant_mutex_);
@@ -262,6 +272,10 @@ public:
         ss << "# HELP notification_idempotency_redis_down_total Total requests rejected or fallen back due to Redis unavailability.\n"
            << "# TYPE notification_idempotency_redis_down_total counter\n"
            << "notification_idempotency_redis_down_total " << redis_down_total_.load(std::memory_order_relaxed) << "\n\n";
+
+        ss << "# HELP redis_fallback_active Whether Redis idempotency is currently degraded/in fallback mode (1=active, 0=healthy).\n"
+           << "# TYPE redis_fallback_active gauge\n"
+           << "redis_fallback_active " << redis_fallback_active_.load(std::memory_order_relaxed) << "\n\n";
 
         ss << "# HELP notification_ingestion_rate_total Cumulative count of notification events processed.\n"
            << "# TYPE notification_ingestion_rate_total counter\n";
@@ -352,6 +366,7 @@ private:
     std::atomic<double> total_latency_accumulated_{0.0};
     std::atomic<uint64_t> latency_sample_count_{0};
     std::atomic<uint64_t> redis_down_total_{0};
+    std::atomic<int> redis_fallback_active_{0};
 };
 
 #endif 

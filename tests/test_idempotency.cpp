@@ -19,7 +19,12 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <arpa/inet.h>
 #include <csignal>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -184,6 +189,33 @@ TEST_F(IdempotencyTest, LocalLruFallbackExpiresAfterTtl) {
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_TRUE(engine.TryInsert("exp-key", "t1"));
+}
+
+TEST_F(IdempotencyTest, FailOpenLruMatchesRedisReserveReleaseConfirmSemantics) {
+    IdempotencyEngine engine(
+        std::chrono::seconds(1),
+        "127.0.0.1",
+        6399,
+        RedisFallbackPolicy::FailOpenLRU,
+        16
+    );
+    EXPECT_FALSE(engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 1);
+
+    // Reserve -> NX blocks duplicate -> Release -> unblocked
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::RESERVED);
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::DUPLICATE);
+    engine.Release("t1:k-rel");
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::RESERVED);
+
+    // Confirm extends TTL to 24h ("done"), surviving past the 1s reserve_ttl
+    engine.Confirm("t1:k-rel", std::chrono::seconds(86400));
+
+    // Unconfirmed reservation expires after reserve_ttl (1s)
+    EXPECT_EQ(engine.Reserve("t1:k-exp", "t1"), ReserveResult::RESERVED);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::DUPLICATE);
+    EXPECT_EQ(engine.Reserve("t1:k-exp", "t1"), ReserveResult::RESERVED);
 }
 
 TEST_F(IdempotencyTest, StartupConfigValidationRejectsInvalidReserveTtl) {
@@ -547,5 +579,297 @@ TEST_F(IdempotencyTest, RealRedis_ForkKill9AfterAcceptRetryAfterReserveTtlDelive
 
     restart_pool.GracefulShutdown(std::chrono::seconds(5));
     restart_engine.DeleteKeyForTesting(expected_redis_key);
+}
+
+namespace {
+
+// Test-managed TCP proxy in front of real Redis (127.0.0.1:6379) that binds an
+// ephemeral port and can simulate stopping/restarting Redis mid-run without
+// disrupting other concurrent processes on port 6379.
+class KillableRedisProxy {
+public:
+    explicit KillableRedisProxy(int upstream_port = 6379)
+        : upstream_port_(upstream_port) {}
+
+    ~KillableRedisProxy() {
+        Stop();
+    }
+
+    int Port() const noexcept { return port_; }
+
+    bool Start() {
+        if (thread_.joinable()) {
+            return true;
+        }
+        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listen_fd_ < 0) {
+            return false;
+        }
+        int opt = 1;
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port_));
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+        if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+            ::listen(listen_fd_, 32) < 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+            return false;
+        }
+
+        if (port_ == 0) {
+            sockaddr_in bound{};
+            socklen_t len = sizeof(bound);
+            if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &len) == 0) {
+                port_ = ntohs(bound.sin_port);
+            }
+        }
+
+        thread_ = std::jthread([this](std::stop_token st) { Run(st); });
+        return port_ > 0;
+    }
+
+    void Stop() {
+        if (thread_.joinable()) {
+            thread_.request_stop();
+            thread_.join();
+        }
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+        }
+    }
+
+    bool Restart() {
+        Stop();
+        return Start();
+    }
+
+private:
+    struct ConnPair {
+        int client_fd{-1};
+        int upstream_fd{-1};
+    };
+
+    static bool SendAll(int fd, const char* data, ssize_t len) {
+        ssize_t sent = 0;
+        while (sent < len) {
+            ssize_t n = ::send(fd, data + sent, static_cast<size_t>(len - sent), MSG_NOSIGNAL);
+            if (n <= 0) {
+                return false;
+            }
+            sent += n;
+        }
+        return true;
+    }
+
+    static void CloseWithReset(int fd) {
+        if (fd >= 0) {
+            struct linger lin{1, 0};
+            ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lin, sizeof(lin));
+            ::close(fd);
+        }
+    }
+
+    void Run(std::stop_token stop_token) {
+        std::vector<ConnPair> conns;
+
+        while (!stop_token.stop_requested()) {
+            std::vector<pollfd> pfds;
+            pfds.reserve(1 + conns.size() * 2);
+            pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+            for (const auto& c : conns) {
+                pfds.push_back(pollfd{c.client_fd, POLLIN, 0});
+                pfds.push_back(pollfd{c.upstream_fd, POLLIN, 0});
+            }
+
+            int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 15);
+            if (rc <= 0) {
+                continue;
+            }
+
+            const size_t existing_count = conns.size();
+            if (pfds[0].revents & POLLIN) {
+                int cfd = ::accept(listen_fd_, nullptr, nullptr);
+                if (cfd >= 0) {
+                    int ufd = ::socket(AF_INET, SOCK_STREAM, 0);
+                    sockaddr_in uaddr{};
+                    uaddr.sin_family = AF_INET;
+                    uaddr.sin_port = htons(static_cast<uint16_t>(upstream_port_));
+                    inet_pton(AF_INET, "127.0.0.1", &uaddr.sin_addr);
+
+                    if (ufd >= 0 && ::connect(ufd, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr)) == 0) {
+                        int nodelay = 1;
+                        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                        ::setsockopt(ufd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                        conns.push_back(ConnPair{cfd, ufd});
+                    } else {
+                        if (ufd >= 0) ::close(ufd);
+                        ::close(cfd);
+                    }
+                }
+            }
+
+            char buf[4096];
+            size_t conn_idx = 0;
+            for (size_t pfd_idx = 0; pfd_idx < existing_count; ++pfd_idx) {
+                bool drop = false;
+                const auto& p_client = pfds[1 + pfd_idx * 2];
+                const auto& p_up = pfds[1 + pfd_idx * 2 + 1];
+
+                if (p_client.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    drop = true;
+                } else if (p_client.revents & POLLIN) {
+                    ssize_t n = ::recv(conns[conn_idx].client_fd, buf, sizeof(buf), 0);
+                    if (n <= 0 || !SendAll(conns[conn_idx].upstream_fd, buf, n)) {
+                        drop = true;
+                    }
+                }
+
+                if (!drop) {
+                    if (p_up.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                        drop = true;
+                    } else if (p_up.revents & POLLIN) {
+                        ssize_t n = ::recv(conns[conn_idx].upstream_fd, buf, sizeof(buf), 0);
+                        if (n <= 0 || !SendAll(conns[conn_idx].client_fd, buf, n)) {
+                            drop = true;
+                        }
+                    }
+                }
+
+                if (drop) {
+                    CloseWithReset(conns[conn_idx].client_fd);
+                    CloseWithReset(conns[conn_idx].upstream_fd);
+                    conns.erase(conns.begin() + static_cast<std::ptrdiff_t>(conn_idx));
+                } else {
+                    ++conn_idx;
+                }
+            }
+        }
+
+        for (const auto& c : conns) {
+            CloseWithReset(c.client_fd);
+            CloseWithReset(c.upstream_fd);
+        }
+    }
+
+    int upstream_port_;
+    int port_{0};
+    int listen_fd_{-1};
+    std::jthread thread_;
+};
+
+} // namespace
+
+TEST_F(IdempotencyTest, RealRedis_StopRestartChaosTest_FailOpenLruAndFailClosed) {
+    ScopedLogSuppressor suppress;
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-chaos-" + tag;
+
+    {
+        IdempotencyEngine probe(std::chrono::seconds(5), "127.0.0.1", 6379);
+        ASSERT_TRUE(probe.IsRedisHealthy()) << "Real Redis at 127.0.0.1:6379 is required";
+    }
+
+    KillableRedisProxy proxy(6379);
+    ASSERT_TRUE(proxy.Start());
+    const int port = proxy.Port();
+
+    RedisReconnectConfig rcfg;
+    rcfg.connect_timeout = std::chrono::milliseconds(100);
+    rcfg.base_backoff = std::chrono::milliseconds(30);
+    rcfg.max_backoff = std::chrono::milliseconds(200);
+    rcfg.ping_interval = std::chrono::milliseconds(50);
+
+    IdempotencyEngine fail_open_engine(
+        std::chrono::seconds(1), "127.0.0.1", port, RedisFallbackPolicy::FailOpenLRU, 1000, rcfg);
+    ASSERT_TRUE(fail_open_engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 0);
+    EXPECT_NE(MetricsEngine::Instance().GeneratePrometheusFormat().find("redis_fallback_active 0"),
+              std::string::npos);
+
+    // Phase 1: Healthy Redis dedup
+    const std::string key_normal = tenant + ":normal-1";
+    fail_open_engine.DeleteKeyForTesting(key_normal);
+    EXPECT_EQ(fail_open_engine.Reserve(key_normal, tenant), ReserveResult::RESERVED);
+    EXPECT_EQ(fail_open_engine.Reserve(key_normal, tenant), ReserveResult::DUPLICATE);
+    fail_open_engine.Confirm(key_normal);
+    EXPECT_EQ(fail_open_engine.GetValueForTesting(key_normal), std::optional<std::string>("done"));
+
+    // Phase 2: Stop Redis mid-run -> detect outage, redis_fallback_active == 1, FailOpenLRU & FailClosed
+    proxy.Stop();
+
+    const auto down_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < down_deadline) {
+        if (!fail_open_engine.IsRedisHealthy() &&
+            MetricsEngine::Instance().GetRedisFallbackActive() == 1) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    EXPECT_FALSE(fail_open_engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 1);
+    EXPECT_NE(MetricsEngine::Instance().GeneratePrometheusFormat().find("redis_fallback_active 1"),
+              std::string::npos);
+
+    // FailOpenLRU preserves Reserve / Release / Confirm semantics while Redis is down
+    const std::string key_degraded = tenant + ":degraded-1";
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::RESERVED);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::DUPLICATE);
+    fail_open_engine.Release(key_degraded);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::RESERVED);
+    fail_open_engine.Confirm(key_degraded);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::DUPLICATE);
+
+    // FailClosed rejects requests while Redis is down and recovers when Redis returns
+    IdempotencyEngine fail_closed_engine(
+        std::chrono::seconds(30), "127.0.0.1", port, RedisFallbackPolicy::FailClosed, 1000, rcfg);
+    EXPECT_FALSE(fail_closed_engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 1);
+    EXPECT_EQ(fail_closed_engine.Reserve(tenant + ":fc-down", tenant), ReserveResult::UNAVAILABLE);
+
+    // Phase 3: Restart Redis -> automatic reconnection & recovery (redis_fallback_active == 0)
+    ASSERT_TRUE(proxy.Restart());
+
+    const auto up_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < up_deadline) {
+        if (fail_open_engine.IsRedisHealthy() &&
+            fail_closed_engine.IsRedisHealthy() &&
+            MetricsEngine::Instance().GetRedisFallbackActive() == 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    EXPECT_TRUE(fail_open_engine.IsRedisHealthy());
+    EXPECT_TRUE(fail_closed_engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 0);
+    EXPECT_NE(MetricsEngine::Instance().GeneratePrometheusFormat().find("redis_fallback_active 0"),
+              std::string::npos);
+
+    // Real Redis dedup resumes on both FailOpenLRU and FailClosed engines
+    const std::string key_recovered_open = tenant + ":recovered-open";
+    const std::string key_recovered_closed = tenant + ":recovered-closed";
+    fail_open_engine.DeleteKeyForTesting(key_recovered_open);
+    fail_closed_engine.DeleteKeyForTesting(key_recovered_closed);
+
+    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::RESERVED);
+    EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open), std::optional<std::string>("reserved"));
+    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::DUPLICATE);
+    fail_open_engine.Confirm(key_recovered_open);
+    EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open), std::optional<std::string>("done"));
+
+    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::RESERVED);
+    EXPECT_EQ(fail_closed_engine.GetValueForTesting(key_recovered_closed), std::optional<std::string>("reserved"));
+    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::DUPLICATE);
+
+    fail_open_engine.DeleteKeyForTesting(key_normal);
+    fail_open_engine.DeleteKeyForTesting(key_recovered_open);
+    fail_closed_engine.DeleteKeyForTesting(key_recovered_closed);
+    proxy.Stop();
 }
 #endif
