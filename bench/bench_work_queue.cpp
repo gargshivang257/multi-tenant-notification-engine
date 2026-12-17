@@ -28,8 +28,22 @@ static void BM_PushPopQueue(benchmark::State& state) {
         auto out = queue.TryPop();
         benchmark::DoNotOptimize(out);
     }
+    state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_PushPopQueue);
+
+static void BM_PushPopQueue_Move(benchmark::State& state) {
+    BoundedWorkQueue<NotificationPayload> queue(1024);
+
+    for (auto _ : state) {
+        NotificationPayload payload = MakeBenchPayload();
+        queue.TryPush(std::move(payload));
+        auto out = queue.TryPop();
+        benchmark::DoNotOptimize(out);
+    }
+    state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_PushPopQueue_Move);
 
 static void BM_StealContention(benchmark::State& state) {
     static std::unique_ptr<BoundedWorkQueue<NotificationPayload>> shared_queue;
@@ -38,6 +52,7 @@ static void BM_StealContention(benchmark::State& state) {
     }
 
     NotificationPayload payload = MakeBenchPayload();
+    int64_t ops = 0;
     for (auto _ : state) {
         if (state.thread_index() == 0) {
             if (!shared_queue->TryPush(payload)) {
@@ -48,7 +63,9 @@ static void BM_StealContention(benchmark::State& state) {
             auto stolen = shared_queue->TrySteal();
             benchmark::DoNotOptimize(stolen);
         }
+        ++ops;
     }
+    state.SetItemsProcessed(ops);
 
     if (state.thread_index() == 0) {
         shared_queue.reset();
