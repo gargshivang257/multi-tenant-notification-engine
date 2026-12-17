@@ -23,7 +23,6 @@
 #include "gateway/TelemetryServer.hpp"
 #include "providers/CircuitBreaker.hpp"
 #include "providers/NotificationProvider.hpp"
-#include "queue/RabbitClient.hpp"
 #include "worker/DlqManager.hpp"
 #include "worker/WorkerPool.hpp"
 
@@ -315,7 +314,6 @@ ScenarioResult RunSteadyStateScenario(const LoadTestOptions& opts) {
         "tenant_alpha", "tenant_beta", "tenant_gamma", "tenant_delta"
     };
 
-    RabbitClient rabbit("");
     IdempotencyEngine idempotency(
         std::chrono::seconds(60), "127.0.0.1", 0, RedisFallbackPolicy::LOCAL_LRU, 100000);
     idempotency.SetRedisHookForTesting([](const std::string&, long long) -> std::optional<bool> {
@@ -333,7 +331,7 @@ ScenarioResult RunSteadyStateScenario(const LoadTestOptions& opts) {
 
     WorkerPoolConfig wp_cfg;
     wp_cfg.deque_capacity = 65536;
-    WorkerPool pool(opts.workers, rabbit, provider, wp_cfg);
+    WorkerPool pool(opts.workers, provider, wp_cfg);
     pool.Start();
 
     std::atomic<uint64_t> submitted{0};
@@ -433,7 +431,6 @@ ScenarioResult RunSteadyStateScenario(const LoadTestOptions& opts) {
 ScenarioResult RunNoisyNeighborScenario(const LoadTestOptions& opts) {
     MetricsEngine::Instance().ResetForTesting();
 
-    RabbitClient rabbit("");
     IdempotencyEngine idempotency(
         std::chrono::seconds(60), "127.0.0.1", 0, RedisFallbackPolicy::LOCAL_LRU, 100000);
     idempotency.SetRedisHookForTesting([](const std::string&, long long) -> std::optional<bool> {
@@ -451,7 +448,7 @@ ScenarioResult RunNoisyNeighborScenario(const LoadTestOptions& opts) {
 
     WorkerPoolConfig wp_cfg;
     wp_cfg.deque_capacity = 65536;
-    WorkerPool pool(opts.workers, rabbit, provider, wp_cfg);
+    WorkerPool pool(opts.workers, provider, wp_cfg);
     pool.Start();
 
     std::atomic<uint64_t> submitted{0};
@@ -600,7 +597,6 @@ ScenarioResult RunNoisyNeighborScenario(const LoadTestOptions& opts) {
 ScenarioResult RunChaosScenario(const LoadTestOptions& opts) {
     MetricsEngine::Instance().ResetForTesting();
 
-    RabbitClient rabbit("");
     IdempotencyEngine idempotency(
         std::chrono::seconds(60), "127.0.0.1", 0, RedisFallbackPolicy::LOCAL_LRU, 100000);
     idempotency.SetRedisHookForTesting([](const std::string&, long long) -> std::optional<bool> {
@@ -623,7 +619,7 @@ ScenarioResult RunChaosScenario(const LoadTestOptions& opts) {
     wp_cfg.circuit_breaker.half_open_max_probes = 3;
     wp_cfg.deque_capacity = 65536;
 
-    WorkerPool pool(opts.workers, rabbit, provider, wp_cfg);
+    WorkerPool pool(opts.workers, provider, wp_cfg);
     pool.Start();
 
     auto breaker = pool.GetCircuitBreakerRegistry().GetOrCreate(provider->Name(), "SMS");

@@ -1,45 +1,76 @@
 #ifndef DLQ_MANAGER_HPP
 #define DLQ_MANAGER_HPP
 
+#include "gateway/IdempotencyEngine.hpp"
 #include "gateway/NotificationPayload.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
-class RabbitClient;
+struct DlqConfig {
+    std::string redis_host{};
+    int redis_port{0};
+    std::string stream_key{"dlq:notifications"};
+    std::string fallback_file_path{};
+};
 
 struct DlqRecord {
     NotificationPayload payload;
     ErrorCategory category{ErrorCategory::NONE};
     std::string error_detail;
     std::string sanitized_json;
+    int32_t attempt_count{0};
+    int64_t timestamp_ms{0};
+    std::string stream_entry_id{};
 };
 
 class DlqManager {
 public:
-    explicit DlqManager(RabbitClient* rabbit_client = nullptr,
-                        std::string fallback_file_path = "",
-                        std::string dlq_queue_name = "notifications.dlq");
+    explicit DlqManager(DlqConfig config);
+    explicit DlqManager(std::string fallback_file_path = "",
+                        std::string stream_key = "dlq:notifications");
 
     static std::string ErrorCategoryToString(ErrorCategory category);
+    static ErrorCategory StringToErrorCategory(const std::string& category_str);
 
     bool RouteToDeadLetter(const NotificationPayload& payload,
                            ErrorCategory category,
                            const std::string& error_detail);
 
+    // Reads persisted DLQ entries from Redis Stream (XRANGE), JSONL fallback file,
+    // or in-memory fallback. max_batch == 0 reads all available entries.
+    std::vector<DlqRecord> ReadPersistedEntries(size_t max_batch = 0) const;
+
+    // Removes replayed entries from the underlying store (XDEL on Redis Stream).
+    void AcknowledgeReplayed(const std::vector<DlqRecord>& replayed);
+
     std::vector<DlqRecord> DrainDlq(size_t max_batch);
 
+    size_t GetPersistedCount() const;
     size_t GetPendingFallbackCount() const;
     uint64_t GetTotalRoutedCount() const;
+    bool HasRedisConnection() const noexcept {
+        return redis_pool_ && redis_pool_->HasAnyConnection();
+    }
+
+    void ClearForTesting();
 
 private:
-    RabbitClient* rabbit_client_;
-    std::string fallback_file_path_;
-    std::string dlq_queue_name_;
+    bool PersistToRedisStream(const NotificationPayload& payload,
+                              const std::string& category_str,
+                              const std::string& error_detail,
+                              const std::string& sanitized_json,
+                              int64_t timestamp_ms);
+    bool AppendJsonlWithFsync(const std::string& jsonl_line);
+    std::vector<DlqRecord> ReadJsonlFile(size_t max_batch) const;
+
+    DlqConfig config_;
+    std::unique_ptr<RedisConnectionPool> redis_pool_;
 
     mutable std::mutex mutex_;
     std::deque<DlqRecord> local_fallback_;

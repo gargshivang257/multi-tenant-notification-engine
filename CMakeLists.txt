@@ -52,7 +52,6 @@ if(NOT hiredis_FOUND)
         INTERFACE_INCLUDE_DIRECTORIES "${HIREDIS_INCLUDE_DIR}"
     )
 endif()
-find_package(amqpcpp REQUIRED)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 
@@ -61,7 +60,6 @@ add_library(gateway_lib STATIC
     src/gateway/IdempotencyEngine.cpp
     src/gateway/NotificationGateway.cpp
     src/gateway/ShardedRateLimiter.cpp
-    src/queue/RabbitClient.cpp
     src/worker/WorkerPool.cpp
     src/worker/DlqManager.cpp
     src/providers/MockProvider.cpp
@@ -72,7 +70,6 @@ target_link_libraries(gateway_lib PUBLIC
     OpenSSL::Crypto
     Threads::Threads
     hiredis::hiredis
-    amqpcpp
 )
 
 # Define the runnable application compilation target
@@ -102,7 +99,7 @@ add_executable(engine_tests
     tests/test_work_queue.cpp
     tests/test_metrics.cpp
     tests/test_idempotency.cpp
-    tests/test_rabbit_client.cpp
+    tests/test_dlq_persistence.cpp
     tests/test_sprint3.cpp
     tests/test_sprint4.cpp
 )

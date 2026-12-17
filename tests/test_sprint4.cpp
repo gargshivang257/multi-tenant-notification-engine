@@ -3,7 +3,6 @@
 #include "gateway/ShardedRateLimiter.hpp"
 #include "gateway/TelemetryServer.hpp"
 #include "providers/NotificationProvider.hpp"
-#include "queue/RabbitClient.hpp"
 #include "worker/DlqManager.hpp"
 #include "worker/WorkerPool.hpp"
 
@@ -148,12 +147,11 @@ TEST_F(Sprint4Test, PerTenantNoisyNeighborIsolation) {
 }
 
 TEST_F(Sprint4Test, GracefulShutdownDrainsAllInFlightMessages) {
-    RabbitClient disconnected_rabbit("");
     auto provider = std::make_shared<CountingProvider>();
 
     WorkerPoolConfig cfg;
     cfg.deque_capacity = 256;
-    WorkerPool pool(4, disconnected_rabbit, provider, cfg);
+    WorkerPool pool(4, provider, cfg);
     pool.Start();
 
     constexpr int kTotal = 50;
@@ -174,13 +172,12 @@ TEST_F(Sprint4Test, GracefulShutdownDrainsAllInFlightMessages) {
 }
 
 TEST_F(Sprint4Test, GracefulShutdownTimeoutRoutesRemainingToDlq) {
-    RabbitClient disconnected_rabbit("");
     // Slow provider so 0s drain timeout expires with payloads still in-flight/queued
     auto provider = std::make_shared<CountingProvider>(std::chrono::milliseconds(30));
 
     WorkerPoolConfig cfg;
     cfg.deque_capacity = 256;
-    WorkerPool pool(2, disconnected_rabbit, provider, cfg);
+    WorkerPool pool(2, provider, cfg);
     pool.Start();
 
     constexpr int kTotal = 30;

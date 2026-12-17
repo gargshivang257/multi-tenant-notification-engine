@@ -20,14 +20,15 @@
 #include "worker/DlqManager.hpp"
 #include "worker/WorkQueue.hpp"
 
-class RabbitClient;
-
 struct WorkerPoolConfig {
     int32_t max_retries{3};
     double retry_base_ms{10.0};
     double retry_max_ms{250.0};
     CircuitBreakerConfig circuit_breaker{};
     std::string dlq_fallback_path{};
+    std::string dlq_redis_host{};
+    int dlq_redis_port{0};
+    std::string dlq_stream_key{"dlq:notifications"};
     size_t deque_capacity{1024};
     IdempotencyEngine* idempotency_engine{nullptr};
     std::chrono::seconds confirm_ttl{86400};
@@ -37,10 +38,9 @@ class WorkerPool {
 public:
     static constexpr int32_t MAX_RETRIES = 3;
 
-    WorkerPool(size_t total_threads,
-               RabbitClient& rabbit_client,
-               std::shared_ptr<NotificationProvider> provider = nullptr,
-               WorkerPoolConfig config = {});
+    explicit WorkerPool(size_t total_threads,
+                        std::shared_ptr<NotificationProvider> provider = nullptr,
+                        WorkerPoolConfig config = {});
     ~WorkerPool();
 
     void Start();
@@ -52,6 +52,10 @@ public:
     bool InjectDirectTestPayload(NotificationPayload payload, bool is_critical) {
         return EnqueuePayload(std::move(payload), is_critical);
     }
+
+    // Replay API: bypasses ingress deduplication and injects directly into worker queues.
+    bool EnqueueReplayPayload(NotificationPayload payload, bool is_critical = true);
+    size_t ReplayDlq(size_t max_batch = 0);
 
     DlqManager& GetDlqManager() { return *dlq_manager_; }
     CircuitBreakerRegistry& GetCircuitBreakerRegistry() { return *cb_registry_; }
@@ -91,7 +95,6 @@ private:
     size_t critical_count_;
     size_t dynamic_count_;
     size_t total_capacity_{0};
-    RabbitClient& client_;
     std::shared_ptr<NotificationProvider> provider_;
     WorkerPoolConfig config_;
 

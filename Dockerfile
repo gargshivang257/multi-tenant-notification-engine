@@ -1,5 +1,5 @@
 # ==============================================================================
-# Stage 1: Builder (Ubuntu 24.04 + CMake/Ninja + AMQP-CPP + Release build)
+# Stage 1: Builder (Ubuntu 24.04 + CMake/Ninja + Release build)
 # ==============================================================================
 FROM ubuntu:24.04 AS builder
 
@@ -9,22 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
     cmake \
-    git \
     libhiredis-dev \
     libssl-dev \
     ninja-build \
     && rm -rf /var/lib/apt/lists/*
-
-# Build and install AMQP-CPP v4.3.26 (matching CI configuration)
-RUN git clone --depth 1 --branch v4.3.26 https://github.com/CopernicaMarketingSoftware/AMQP-CPP.git /tmp/AMQP-CPP \
-    && cmake -S /tmp/AMQP-CPP -B /tmp/AMQP-CPP/build -G Ninja \
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DAMQP-CPP_BUILD_SHARED=OFF \
-        -DAMQP-CPP_LINUX_TCP=ON \
-    && cmake --build /tmp/AMQP-CPP/build --parallel \
-    && cmake --install /tmp/AMQP-CPP/build \
-    && rm -rf /tmp/AMQP-CPP
 
 WORKDIR /src
 COPY CMakeLists.txt ./

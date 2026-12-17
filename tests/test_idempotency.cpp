@@ -5,7 +5,6 @@
 #include "gateway/NotificationGateway.hpp"
 #include "gateway/ShardedRateLimiter.hpp"
 #include "providers/NotificationProvider.hpp"
-#include "queue/RabbitClient.hpp"
 #include "worker/WorkerPool.hpp"
 
 #include <atomic>
@@ -200,8 +199,7 @@ TEST_F(IdempotencyTest, StartupConfigValidationRejectsInvalidReserveTtl) {
 
     IdempotencyEngine engine(std::chrono::seconds(30), "127.0.0.1", 6399);
     ShardedRateLimiter limiter(100.0, 1.0);
-    RabbitClient rabbit("");
-    WorkerPool pool(1, rabbit);
+    WorkerPool pool(1);
     EXPECT_THROW(
         NotificationGateway(equal_cfg, engine, limiter, pool),
         std::invalid_argument);
@@ -242,13 +240,12 @@ TEST_F(IdempotencyTest, RealRedis_SameOtpDifferentRecipientsDeliveredToBoth) {
 
     ShardedRateLimiter limiter(1000.0, 1.0);
     limiter.SetTenantQuota(tenant, 100.0, 100.0);
-    RabbitClient rabbit("");
     auto provider = std::make_shared<RecordingProvider>();
 
     WorkerPoolConfig wp_cfg;
     wp_cfg.idempotency_engine = &engine;
     wp_cfg.confirm_ttl = cfg.confirm_ttl;
-    WorkerPool pool(2, rabbit, provider, wp_cfg);
+    WorkerPool pool(2, provider, wp_cfg);
     pool.Start();
 
     NotificationGateway gateway(cfg, engine, limiter, pool);
@@ -304,12 +301,11 @@ TEST_F(IdempotencyTest, RealRedis_RateLimitedRetryDeliveredWithoutTouchingRedisO
     ShardedRateLimiter limiter(1000.0, 1.0);
     limiter.SetTenantQuota(tenant, 10.0, 1.0);
 
-    RabbitClient rabbit("");
     auto provider = std::make_shared<RecordingProvider>();
     WorkerPoolConfig wp_cfg;
     wp_cfg.idempotency_engine = &engine;
     wp_cfg.confirm_ttl = cfg.confirm_ttl;
-    WorkerPool pool(2, rabbit, provider, wp_cfg);
+    WorkerPool pool(2, provider, wp_cfg);
     pool.Start();
 
     NotificationGateway gateway(cfg, engine, limiter, pool);
@@ -373,13 +369,12 @@ TEST_F(IdempotencyTest, RealRedis_FullQueueRejectedReleasesReservationAndRetryDe
     ShardedRateLimiter limiter(1000.0, 1.0);
     limiter.SetTenantQuota(tenant, 1000.0, 1000.0);
 
-    RabbitClient rabbit("");
     auto provider = std::make_shared<RecordingProvider>();
     WorkerPoolConfig wp_cfg;
     wp_cfg.deque_capacity = 2; // Total capacity = 2 -> depth 2 triggers 80% backpressure
     wp_cfg.idempotency_engine = &engine;
     wp_cfg.confirm_ttl = cfg.confirm_ttl;
-    WorkerPool pool(1, rabbit, provider, wp_cfg);
+    WorkerPool pool(1, provider, wp_cfg);
     // Do not start workers yet so queued items fill the queue deterministically.
 
     NotificationGateway gateway(cfg, engine, limiter, pool);
@@ -461,13 +456,12 @@ TEST_F(IdempotencyTest, RealRedis_ForkKill9AfterAcceptRetryAfterReserveTtlDelive
 
         IdempotencyEngine child_engine(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
         ShardedRateLimiter child_limiter(1000.0, 1.0);
-        RabbitClient child_rabbit("");
         auto blocking_provider = std::make_shared<BlockingProvider>();
 
         WorkerPoolConfig wp_cfg;
         wp_cfg.idempotency_engine = &child_engine;
         wp_cfg.confirm_ttl = cfg.confirm_ttl;
-        WorkerPool child_pool(1, child_rabbit, blocking_provider, wp_cfg);
+        WorkerPool child_pool(1, blocking_provider, wp_cfg);
         child_pool.Start();
 
         NotificationGateway child_gateway(cfg, child_engine, child_limiter, child_pool);
@@ -514,13 +508,12 @@ TEST_F(IdempotencyTest, RealRedis_ForkKill9AfterAcceptRetryAfterReserveTtlDelive
     EXPECT_EQ(restart_engine.GetValueForTesting(expected_redis_key), std::optional<std::string>("reserved"));
 
     ShardedRateLimiter restart_limiter(1000.0, 1.0);
-    RabbitClient restart_rabbit("");
     auto restart_provider = std::make_shared<RecordingProvider>();
 
     WorkerPoolConfig wp_cfg;
     wp_cfg.idempotency_engine = &restart_engine;
     wp_cfg.confirm_ttl = restart_cfg.confirm_ttl;
-    WorkerPool restart_pool(1, restart_rabbit, restart_provider, wp_cfg);
+    WorkerPool restart_pool(1, restart_provider, wp_cfg);
     restart_pool.Start();
 
     NotificationGateway restart_gateway(restart_cfg, restart_engine, restart_limiter, restart_pool);

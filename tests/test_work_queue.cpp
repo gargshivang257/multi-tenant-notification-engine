@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 #include "gateway/Logger.hpp"
 #include "providers/NotificationProvider.hpp"
-#include "queue/RabbitClient.hpp"
 #include "worker/WorkQueue.hpp"
 #include "worker/WorkerPool.hpp"
 
@@ -269,12 +268,11 @@ TEST(BoundedWorkQueueStressTest, ExactOnce4Producers4ConsumersAcross1200Iteratio
 
 TEST(WorkerPoolWorkStealingTest, FourProducersFourWorkersExactOnceSmallCapacity) {
     ScopedLogSuppressor suppress_logs;
-    RabbitClient disconnected_rabbit("");
     auto provider = std::make_shared<ExactOnceTrackingProvider>();
 
     WorkerPoolConfig cfg;
     cfg.deque_capacity = 4; // Small capacity per worker queue (total 16)
-    WorkerPool pool(4, disconnected_rabbit, provider, cfg);
+    WorkerPool pool(4, provider, cfg);
     pool.Start();
 
     constexpr int kNumProducers = 4;
@@ -321,12 +319,11 @@ TEST(WorkerPoolWorkStealingTest, FourProducersFourWorkersExactOnceSmallCapacity)
 
 TEST(WorkerPoolWakeupLatencyTest, IdleSingleWorkerP50Under100Us) {
     ScopedLogSuppressor suppress_logs;
-    RabbitClient disconnected_rabbit("");
     auto provider = std::make_shared<WakeupLatencyProvider>();
 
     WorkerPoolConfig cfg;
     cfg.deque_capacity = 64;
-    WorkerPool pool(1, disconnected_rabbit, provider, cfg);
+    WorkerPool pool(1, provider, cfg);
     pool.Start();
 
     constexpr uint64_t kWarmup = 20;

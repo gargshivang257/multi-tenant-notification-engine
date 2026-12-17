@@ -10,7 +10,6 @@
 #include "gateway/Logger.hpp"
 #include "gateway/MetricsEngine.hpp"
 #include "providers/MockProvider.hpp"
-#include "queue/RabbitClient.hpp"
 #include "worker/RetryJitter.hpp"
 
 namespace {
@@ -26,11 +25,9 @@ inline void AppendNumber(std::string& dst, size_t value) {
 } // namespace
 
 WorkerPool::WorkerPool(size_t total_threads,
-                       RabbitClient& rabbit_client,
                        std::shared_ptr<NotificationProvider> provider,
                        WorkerPoolConfig config)
     : total_threads_(total_threads == 0 ? 1 : total_threads),
-      client_(rabbit_client),
       provider_(provider ? std::move(provider) : std::make_shared<MockProvider>(false)),
       config_(std::move(config)) {
 
@@ -39,7 +36,12 @@ WorkerPool::WorkerPool(size_t total_threads,
     dynamic_count_ = total_threads_ - critical_count_;
 
     cb_registry_ = std::make_unique<CircuitBreakerRegistry>(config_.circuit_breaker);
-    dlq_manager_ = std::make_unique<DlqManager>(&client_, config_.dlq_fallback_path);
+    DlqConfig dlq_cfg;
+    dlq_cfg.redis_host = config_.dlq_redis_host;
+    dlq_cfg.redis_port = config_.dlq_redis_port;
+    dlq_cfg.stream_key = config_.dlq_stream_key;
+    dlq_cfg.fallback_file_path = config_.dlq_fallback_path;
+    dlq_manager_ = std::make_unique<DlqManager>(std::move(dlq_cfg));
 
     local_queues_.reserve(total_threads_);
     for (size_t i = 0; i < total_threads_; ++i) {
@@ -231,6 +233,48 @@ bool WorkerPool::PushToAnyQueueAndNotify(NotificationPayload payload, size_t pre
         }
     }
     return false;
+}
+
+bool WorkerPool::EnqueueReplayPayload(NotificationPayload payload, bool is_critical) {
+    if (!accepting_.load(std::memory_order_acquire)) [[unlikely]] {
+        return false;
+    }
+
+    payload.retry_count = 0;
+    payload.enqueued_at = std::chrono::steady_clock::now();
+    if (config_.idempotency_engine != nullptr && payload.dedup_key.empty() &&
+        !payload.idempotency_key.empty()) {
+        payload.dedup_key = config_.idempotency_engine->BuildDedupKey(payload);
+    }
+
+    const size_t preferred = is_critical || dynamic_count_ == 0
+                                 ? (enqueue_rr_.fetch_add(1, std::memory_order_relaxed) % critical_count_)
+                                 : (critical_count_ +
+                                    (enqueue_rr_.fetch_add(1, std::memory_order_relaxed) % dynamic_count_));
+    return PushToAnyQueueAndNotify(std::move(payload), preferred);
+}
+
+size_t WorkerPool::ReplayDlq(size_t max_batch) {
+    auto entries = dlq_manager_->ReadPersistedEntries(max_batch);
+    if (entries.empty()) {
+        return 0;
+    }
+
+    std::vector<DlqRecord> replayed;
+    replayed.reserve(entries.size());
+    for (auto& rec : entries) {
+        NotificationPayload replay_payload = rec.payload;
+        if (EnqueueReplayPayload(std::move(replay_payload), true)) {
+            replayed.push_back(std::move(rec));
+        } else {
+            break;
+        }
+    }
+
+    if (!replayed.empty()) {
+        dlq_manager_->AcknowledgeReplayed(replayed);
+    }
+    return replayed.size();
 }
 
 void WorkerPool::ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay) {

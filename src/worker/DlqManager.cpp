@@ -2,18 +2,153 @@
 #include "worker/DlqSanitizer.hpp"
 #include "gateway/Logger.hpp"
 #include "gateway/MetricsEngine.hpp"
-#include "queue/RabbitClient.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <sstream>
+#include <thread>
 #include <utility>
 
-DlqManager::DlqManager(RabbitClient* rabbit_client,
-                       std::string fallback_file_path,
-                       std::string dlq_queue_name)
-    : rabbit_client_(rabbit_client),
-      fallback_file_path_(std::move(fallback_file_path)),
-      dlq_queue_name_(std::move(dlq_queue_name)) {}
+#ifdef _WIN32
+#include <io.h>
+#include <sys/stat.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+class ScopedDlqRedisSlot {
+public:
+    explicit ScopedDlqRedisSlot(RedisConnectionPool& pool) noexcept : pool_(pool) {
+        for (int attempt = 0; attempt < 1024; ++attempt) {
+            slot_ = pool_.Acquire();
+            if (slot_ >= 0) {
+                return;
+            }
+            std::this_thread::yield();
+        }
+    }
+
+    ~ScopedDlqRedisSlot() {
+        if (slot_ >= 0) {
+            pool_.Release(slot_);
+        }
+    }
+
+    ScopedDlqRedisSlot(const ScopedDlqRedisSlot&) = delete;
+    ScopedDlqRedisSlot& operator=(const ScopedDlqRedisSlot&) = delete;
+
+    redisContext* Context() const noexcept {
+        return (slot_ >= 0) ? pool_.Get(slot_) : nullptr;
+    }
+
+private:
+    RedisConnectionPool& pool_;
+    int slot_{-1};
+};
+
+// Minimal JSON field extractor for flat JSON objects written by DlqSanitizer / JSONL.
+std::string ExtractJsonStringField(const std::string& json, const std::string& field) {
+    const std::string pattern = "\"" + field + "\":";
+    size_t pos = json.find(pattern);
+    if (pos == std::string::npos) {
+        return "";
+    }
+    pos += pattern.size();
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) {
+        ++pos;
+    }
+    if (pos >= json.size() || json[pos] != '\"') {
+        return "";
+    }
+    ++pos;
+    std::string out;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '\"') {
+            break;
+        }
+        if (c == '\\' && pos < json.size()) {
+            char esc = json[pos++];
+            switch (esc) {
+                case '\"': out.push_back('\"'); break;
+                case '\\': out.push_back('\\'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(esc); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+int64_t ExtractJsonIntField(const std::string& json, const std::string& field) {
+    const std::string pattern = "\"" + field + "\":";
+    size_t pos = json.find(pattern);
+    if (pos == std::string::npos) {
+        return 0;
+    }
+    pos += pattern.size();
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) {
+        ++pos;
+    }
+    size_t end = pos;
+    if (end < json.size() && json[end] == '-') {
+        ++end;
+    }
+    while (end < json.size() && std::isdigit(static_cast<unsigned char>(json[end]))) {
+        ++end;
+    }
+    if (end == pos) {
+        return 0;
+    }
+    return std::stoll(json.substr(pos, end - pos));
+}
+
+DlqRecord ParseJsonlRecord(const std::string& line) {
+    DlqRecord rec;
+    rec.sanitized_json = line;
+    rec.payload.message_id = ExtractJsonStringField(line, "failed_message_id");
+    rec.payload.tenant_id = ExtractJsonStringField(line, "tenant_id");
+    rec.payload.idempotency_key = ExtractJsonStringField(line, "idempotency_key");
+    rec.payload.channel = ExtractJsonStringField(line, "channel");
+    rec.payload.template_id = ExtractJsonStringField(line, "template_id");
+    rec.payload.recipient = ExtractJsonStringField(line, "recipient");
+    rec.payload.body = ExtractJsonStringField(line, "body");
+    const std::string cat_str = ExtractJsonStringField(line, "error_category");
+    rec.category = DlqManager::StringToErrorCategory(cat_str);
+    rec.error_detail = ExtractJsonStringField(line, "error");
+    rec.attempt_count = static_cast<int32_t>(ExtractJsonIntField(line, "attempt_count"));
+    rec.payload.retry_count = rec.attempt_count;
+    rec.timestamp_ms = ExtractJsonIntField(line, "timestamp");
+    return rec;
+}
+
+} // namespace
+
+DlqManager::DlqManager(DlqConfig config)
+    : config_(std::move(config)) {
+    if (config_.stream_key.empty()) {
+        config_.stream_key = "dlq:notifications";
+    }
+    if (!config_.redis_host.empty() && config_.redis_port > 0) {
+        redis_pool_ = std::make_unique<RedisConnectionPool>(config_.redis_host, config_.redis_port);
+    }
+}
+
+DlqManager::DlqManager(std::string fallback_file_path, std::string stream_key)
+    : DlqManager(DlqConfig{"", 0, std::move(stream_key), std::move(fallback_file_path)}) {}
 
 std::string DlqManager::ErrorCategoryToString(ErrorCategory category) {
     switch (category) {
@@ -26,40 +161,158 @@ std::string DlqManager::ErrorCategoryToString(ErrorCategory category) {
     return "UNKNOWN";
 }
 
+ErrorCategory DlqManager::StringToErrorCategory(const std::string& category_str) {
+    if (category_str == "TRANSIENT_HTTP_5XX") return ErrorCategory::TRANSIENT_HTTP_5XX;
+    if (category_str == "RATE_LIMITED") return ErrorCategory::RATE_LIMITED;
+    if (category_str == "INVALID_PAYLOAD") return ErrorCategory::INVALID_PAYLOAD;
+    if (category_str == "PROVIDER_DOWN") return ErrorCategory::PROVIDER_DOWN;
+    return ErrorCategory::NONE;
+}
+
+bool DlqManager::PersistToRedisStream(const NotificationPayload& payload,
+                                      const std::string& category_str,
+                                      const std::string& error_detail,
+                                      const std::string& sanitized_json,
+                                      int64_t timestamp_ms) {
+    if (!HasRedisConnection()) {
+        return false;
+    }
+
+    ScopedDlqRedisSlot slot(*redis_pool_);
+    redisContext* ctx = slot.Context();
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    const std::string attempt_str = std::to_string(payload.retry_count);
+    const std::string ts_str = std::to_string(timestamp_ms);
+
+    std::array<const char*, 23> argv = {
+        "XADD",
+        config_.stream_key.c_str(),
+        "*",
+        "payload", sanitized_json.c_str(),
+        "tenant_id", payload.tenant_id.c_str(),
+        "idempotency_key", payload.idempotency_key.c_str(),
+        "error", error_detail.c_str(),
+        "error_category", category_str.c_str(),
+        "attempt_count", attempt_str.c_str(),
+        "timestamp", ts_str.c_str(),
+        "message_id", payload.message_id.c_str(),
+        "channel", payload.channel.c_str(),
+        "template_id", payload.template_id.c_str()
+    };
+
+    std::array<size_t, 23> argvlen{};
+    for (size_t i = 0; i < argv.size(); ++i) {
+        argvlen[i] = std::strlen(argv[i]);
+    }
+
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
+
+    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR) {
+        if (reply != nullptr) {
+            freeReplyObject(reply);
+        }
+        return false;
+    }
+
+    const bool ok = (reply->type == REDIS_REPLY_STRING);
+    freeReplyObject(reply);
+    return ok;
+}
+
+bool DlqManager::AppendJsonlWithFsync(const std::string& jsonl_line) {
+    if (config_.fallback_file_path.empty()) {
+        return false;
+    }
+
+    const std::string line_with_nl = jsonl_line + "\n";
+#ifdef _WIN32
+    int fd = _open(config_.fallback_file_path.c_str(),
+                   _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY,
+                   _S_IREAD | _S_IWRITE);
+    if (fd < 0) {
+        return false;
+    }
+    const char* ptr = line_with_nl.data();
+    size_t remaining = line_with_nl.size();
+    bool write_ok = true;
+    while (remaining > 0) {
+        int written = _write(fd, ptr, static_cast<unsigned int>(remaining));
+        if (written <= 0) {
+            write_ok = false;
+            break;
+        }
+        ptr += written;
+        remaining -= static_cast<size_t>(written);
+    }
+    if (write_ok) {
+        _commit(fd);
+    }
+    _close(fd);
+    return write_ok;
+#else
+    int fd = ::open(config_.fallback_file_path.c_str(),
+                    O_WRONLY | O_CREAT | O_APPEND,
+                    0644);
+    if (fd < 0) {
+        return false;
+    }
+    const char* ptr = line_with_nl.data();
+    size_t remaining = line_with_nl.size();
+    bool write_ok = true;
+    while (remaining > 0) {
+        ssize_t written = ::write(fd, ptr, remaining);
+        if (written <= 0) {
+            write_ok = false;
+            break;
+        }
+        ptr += written;
+        remaining -= static_cast<size_t>(written);
+    }
+    if (write_ok) {
+        ::fsync(fd);
+    }
+    ::close(fd);
+    return write_ok;
+#endif
+}
+
 bool DlqManager::RouteToDeadLetter(const NotificationPayload& payload,
                                    ErrorCategory category,
                                    const std::string& error_detail) {
-    std::string category_str = ErrorCategoryToString(category);
-    std::string sanitized_json = DlqSanitizer::SerializeSanitized(payload, category_str);
+    const int64_t timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+    const std::string category_str = ErrorCategoryToString(category);
+    const std::string sanitized_json =
+        DlqSanitizer::SerializeSanitized(payload, category_str, error_detail, timestamp_ms);
 
     MetricsEngine::Instance().IncrementDlqCount(payload.tenant_id, category_str);
     total_routed_.fetch_add(1, std::memory_order_relaxed);
 
-    if (rabbit_client_ != nullptr && rabbit_client_->IsConnected()) {
-        if (rabbit_client_->PublishMessage(dlq_queue_name_, payload)) {
-            SafeLogger::Instance().LogLine(
-                "[DLQ MANAGER] Routed message " + payload.message_id +
-                " (" + category_str + ") to queue DLQ: " + error_detail);
-            return true;
-        }
+    if (PersistToRedisStream(payload, category_str, error_detail, sanitized_json, timestamp_ms)) {
+        SafeLogger::Instance().LogLine(
+            "[DLQ MANAGER] Persisted message " + payload.message_id +
+            " (" + category_str + ") to Redis Stream " + config_.stream_key + ": " + error_detail);
+        return true;
     }
 
-    // Fallback to local append-only storage when queue client is unavailable
+    // Fallback to fsync'd append-only JSONL file + in-memory queue when Redis is not configured/available
     {
         std::lock_guard<std::mutex> lock(mutex_);
         local_fallback_.push_back(DlqRecord{
             payload,
             category,
             error_detail,
-            sanitized_json
+            sanitized_json,
+            payload.retry_count,
+            timestamp_ms,
+            ""
         });
-
-        if (!fallback_file_path_.empty()) {
-            std::ofstream out(fallback_file_path_, std::ios::app);
-            if (out.is_open()) {
-                out << sanitized_json << "\n";
-            }
-        }
+        AppendJsonlWithFsync(sanitized_json);
     }
 
     SafeLogger::Instance().LogLine(
@@ -68,29 +321,199 @@ bool DlqManager::RouteToDeadLetter(const NotificationPayload& payload,
     return false;
 }
 
+std::vector<DlqRecord> DlqManager::ReadJsonlFile(size_t max_batch) const {
+    std::vector<DlqRecord> records;
+    std::ifstream in(config_.fallback_file_path);
+    if (!in.is_open()) {
+        return records;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        records.push_back(ParseJsonlRecord(line));
+        if (max_batch > 0 && records.size() >= max_batch) {
+            break;
+        }
+    }
+    return records;
+}
+
+std::vector<DlqRecord> DlqManager::ReadPersistedEntries(size_t max_batch) const {
+    if (HasRedisConnection()) {
+        ScopedDlqRedisSlot slot(*redis_pool_);
+        redisContext* ctx = slot.Context();
+        if (ctx != nullptr) {
+            redisReply* reply = nullptr;
+            if (max_batch > 0) {
+                reply = static_cast<redisReply*>(redisCommand(
+                    ctx, "XRANGE %s - + COUNT %zu", config_.stream_key.c_str(), max_batch));
+            } else {
+                reply = static_cast<redisReply*>(redisCommand(
+                    ctx, "XRANGE %s - +", config_.stream_key.c_str()));
+            }
+
+            if (reply != nullptr && reply->type == REDIS_REPLY_ARRAY) {
+                std::vector<DlqRecord> records;
+                records.reserve(reply->elements);
+                for (size_t i = 0; i < reply->elements; ++i) {
+                    redisReply* entry = reply->element[i];
+                    if (entry == nullptr || entry->type != REDIS_REPLY_ARRAY || entry->elements < 2) {
+                        continue;
+                    }
+                    DlqRecord rec;
+                    if (entry->element[0]->type == REDIS_REPLY_STRING) {
+                        rec.stream_entry_id.assign(entry->element[0]->str, entry->element[0]->len);
+                    }
+                    redisReply* fields = entry->element[1];
+                    if (fields != nullptr && fields->type == REDIS_REPLY_ARRAY) {
+                        for (size_t f = 0; f + 1 < fields->elements; f += 2) {
+                            if (fields->element[f]->type != REDIS_REPLY_STRING ||
+                                fields->element[f + 1]->type != REDIS_REPLY_STRING) {
+                                continue;
+                            }
+                            const std::string k(fields->element[f]->str, fields->element[f]->len);
+                            const std::string v(fields->element[f + 1]->str, fields->element[f + 1]->len);
+                            if (k == "payload") rec.sanitized_json = v;
+                            else if (k == "tenant_id") rec.payload.tenant_id = v;
+                            else if (k == "idempotency_key") rec.payload.idempotency_key = v;
+                            else if (k == "error") rec.error_detail = v;
+                            else if (k == "error_category") rec.category = StringToErrorCategory(v);
+                            else if (k == "attempt_count") {
+                                rec.attempt_count = std::stoi(v);
+                                rec.payload.retry_count = rec.attempt_count;
+                            } else if (k == "timestamp") {
+                                rec.timestamp_ms = std::stoll(v);
+                            } else if (k == "message_id") {
+                                rec.payload.message_id = v;
+                            } else if (k == "channel") {
+                                rec.payload.channel = v;
+                            } else if (k == "template_id") {
+                                rec.payload.template_id = v;
+                            }
+                        }
+                    }
+                    if (rec.payload.recipient.empty() && !rec.sanitized_json.empty()) {
+                        rec.payload.recipient = ExtractJsonStringField(rec.sanitized_json, "recipient");
+                    }
+                    if (rec.payload.body.empty() && !rec.sanitized_json.empty()) {
+                        rec.payload.body = ExtractJsonStringField(rec.sanitized_json, "body");
+                    }
+                    records.push_back(std::move(rec));
+                }
+                freeReplyObject(reply);
+                return records;
+            }
+            if (reply != nullptr) {
+                freeReplyObject(reply);
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.fallback_file_path.empty()) {
+        auto file_records = ReadJsonlFile(max_batch);
+        if (!file_records.empty() || local_fallback_.empty()) {
+            return file_records;
+        }
+    }
+
+    std::vector<DlqRecord> records;
+    const size_t count = (max_batch == 0)
+                             ? local_fallback_.size()
+                             : std::min(max_batch, local_fallback_.size());
+    records.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        records.push_back(local_fallback_[i]);
+    }
+    return records;
+}
+
+void DlqManager::AcknowledgeReplayed(const std::vector<DlqRecord>& replayed) {
+    if (replayed.empty()) {
+        return;
+    }
+
+    if (HasRedisConnection()) {
+        ScopedDlqRedisSlot slot(*redis_pool_);
+        redisContext* ctx = slot.Context();
+        if (ctx != nullptr) {
+            std::vector<const char*> argv;
+            std::vector<size_t> argvlen;
+            argv.push_back("XDEL");
+            argvlen.push_back(4);
+            argv.push_back(config_.stream_key.c_str());
+            argvlen.push_back(config_.stream_key.size());
+            for (const auto& rec : replayed) {
+                if (!rec.stream_entry_id.empty()) {
+                    argv.push_back(rec.stream_entry_id.c_str());
+                    argvlen.push_back(rec.stream_entry_id.size());
+                }
+            }
+            if (argv.size() > 2) {
+                redisReply* reply = static_cast<redisReply*>(
+                    redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
+                if (reply != nullptr) {
+                    freeReplyObject(reply);
+                }
+            }
+            return;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const size_t remove_count = std::min(replayed.size(), local_fallback_.size());
+    for (size_t i = 0; i < remove_count; ++i) {
+        local_fallback_.pop_front();
+    }
+}
+
 std::vector<DlqRecord> DlqManager::DrainDlq(size_t max_batch) {
     std::vector<DlqRecord> drained;
     if (max_batch == 0) {
         return drained;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        size_t count = std::min(max_batch, local_fallback_.size());
-        drained.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            drained.push_back(std::move(local_fallback_.front()));
-            local_fallback_.pop_front();
-        }
+    if (HasRedisConnection()) {
+        drained = ReadPersistedEntries(max_batch);
+        AcknowledgeReplayed(drained);
+        return drained;
     }
 
-    if (rabbit_client_ != nullptr && rabbit_client_->IsConnected()) {
-        for (const auto& rec : drained) {
-            rabbit_client_->PublishMessage(dlq_queue_name_, rec.payload);
-        }
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t count = std::min(max_batch, local_fallback_.size());
+    drained.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        drained.push_back(std::move(local_fallback_.front()));
+        local_fallback_.pop_front();
     }
-
     return drained;
+}
+
+size_t DlqManager::GetPersistedCount() const {
+    if (HasRedisConnection()) {
+        ScopedDlqRedisSlot slot(*redis_pool_);
+        redisContext* ctx = slot.Context();
+        if (ctx != nullptr) {
+            redisReply* reply = static_cast<redisReply*>(
+                redisCommand(ctx, "XLEN %s", config_.stream_key.c_str()));
+            if (reply != nullptr) {
+                size_t count = 0;
+                if (reply->type == REDIS_REPLY_INTEGER && reply->integer >= 0) {
+                    count = static_cast<size_t>(reply->integer);
+                }
+                freeReplyObject(reply);
+                return count;
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.fallback_file_path.empty()) {
+        return ReadJsonlFile(0).size();
+    }
+    return local_fallback_.size();
 }
 
 size_t DlqManager::GetPendingFallbackCount() const {
@@ -100,4 +523,24 @@ size_t DlqManager::GetPendingFallbackCount() const {
 
 uint64_t DlqManager::GetTotalRoutedCount() const {
     return total_routed_.load(std::memory_order_relaxed);
+}
+
+void DlqManager::ClearForTesting() {
+    if (HasRedisConnection()) {
+        ScopedDlqRedisSlot slot(*redis_pool_);
+        redisContext* ctx = slot.Context();
+        if (ctx != nullptr) {
+            redisReply* reply = static_cast<redisReply*>(
+                redisCommand(ctx, "DEL %s", config_.stream_key.c_str()));
+            if (reply != nullptr) {
+                freeReplyObject(reply);
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    local_fallback_.clear();
+    if (!config_.fallback_file_path.empty()) {
+        std::ofstream out(config_.fallback_file_path, std::ios::trunc);
+    }
 }

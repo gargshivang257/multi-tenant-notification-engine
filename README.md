@@ -21,7 +21,7 @@ flowchart LR
     F --> G[Worker Pool]
     G --> D[Routing Agent<br/>string_view Inspection]
     D --> H{Poison Pill?<br/>retry_count >= max}
-    H -->|Yes| DLQ[DLQ Manager<br/>DlqSanitizer + Queue / File Fallback]
+    H -->|Yes| DLQ[DLQ Manager<br/>DlqSanitizer + Redis Streams XADD / fsync JSONL]
     H -->|No| CB[Circuit Breaker<br/>CLOSED / OPEN / HALF_OPEN]
     CB -->|OPEN| DLQ
     CB -->|CLOSED / HALF_OPEN| P[Provider Adapter<br/>Send]
@@ -93,7 +93,8 @@ Measured with **Google Benchmark** (`Release` build, 5 repetitions, median laten
   * Duplicate suppression during an in-flight crash window is bounded by `reserve_ttl`.
   * Delivery is **at-least-once** across crashes (a crash after provider delivery but before `Confirm` leaves the key `reserved`, allowing a duplicate retry after `reserve_ttl` expires).
 * **Multi-Tenant Isolation:** Dedicated per-tenant `alignas(64)` token buckets (`std::shared_mutex` map) paired with a global system ceiling so a noisy tenant cannot starve others.
-* **Fault Tolerance & Graceful Shutdown:** Per-(provider, channel) `CircuitBreaker`, poison-pill detection, non-blocking delayed retry scheduler with jittered backoff, sanitized `DlqManager` (queue client + append-only fallback), 80% queue-depth backpressure shedding, and `SIGINT`/`SIGTERM` in-flight draining.
+* **Fault Tolerance, Durable DLQ & Replay:** Per-(provider, channel) `CircuitBreaker`, poison-pill detection, non-blocking delayed retry scheduler with jittered backoff, PII-sanitized `DlqManager` persisting to Redis Streams (`XADD`) or `fsync()`ed append-only JSONL fallback (`payload`, `tenant_id`, `idempotency_key`, `error`, `attempt_count`, `timestamp`), 80% queue-depth backpressure shedding, and `SIGINT`/`SIGTERM` in-flight draining.
+* **DLQ Replay (`--replay-dlq` / `WorkerPool::ReplayDlq`):** Reads persisted DLQ entries and injects them directly into worker queues—bypassing ingress deduplication so the 24h `done` key does not reject replays—while forwarding the original `idempotency_key`. **Replay semantics are at-least-once.**
 * **Hardened Observability:** Prometheus `/metrics` endpoint with `select()`-based non-blocking accept loops, 5s `SO_RCVTIMEO`/`SO_SNDTIMEO` socket timeouts, and strict path validation.
 
 ---

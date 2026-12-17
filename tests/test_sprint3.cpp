@@ -2,7 +2,6 @@
 #include "gateway/MetricsEngine.hpp"
 #include "providers/CircuitBreaker.hpp"
 #include "providers/NotificationProvider.hpp"
-#include "queue/RabbitClient.hpp"
 #include "worker/DlqManager.hpp"
 #include "worker/WorkerPool.hpp"
 
@@ -132,11 +131,7 @@ TEST_F(Sprint3Test, CircuitBreakerHalfOpenProbeFailureReopens) {
 }
 
 TEST_F(Sprint3Test, DlqManagerRoutingSanitizationAndDraining) {
-    // Disconnected RabbitClient (empty URI) forces local fallback storage
-    RabbitClient disconnected_rabbit("");
-    EXPECT_FALSE(disconnected_rabbit.IsConnected());
-
-    DlqManager dlq(&disconnected_rabbit);
+    DlqManager dlq;
     dlq.RouteToDeadLetter(MakePayload("msg-1", "tenant-a", 3),
                           ErrorCategory::TRANSIENT_HTTP_5XX,
                           "503 Service Unavailable");
@@ -172,12 +167,11 @@ TEST_F(Sprint3Test, DlqManagerRoutingSanitizationAndDraining) {
 }
 
 TEST_F(Sprint3Test, WorkerPoolPoisonPillDetectionSkipsProviderSend) {
-    RabbitClient rabbit(""); // Disconnected so ConsumeMessage returns nullopt and DLQ uses local fallback
     auto provider = std::make_shared<StubProvider>(0);
 
     WorkerPoolConfig cfg;
     cfg.max_retries = 3;
-    WorkerPool pool(2, rabbit, provider, cfg);
+    WorkerPool pool(2, provider, cfg);
     pool.Start();
 
     // retry_count == 3 >= max_retries (3) -> poison pill
@@ -197,7 +191,6 @@ TEST_F(Sprint3Test, WorkerPoolPoisonPillDetectionSkipsProviderSend) {
 }
 
 TEST_F(Sprint3Test, WorkerPoolNonBlockingRetryAndExhaustionToDlq) {
-    RabbitClient rabbit("");
     auto provider = std::make_shared<StubProvider>();
     provider->SetAlwaysFail(true);
 
@@ -207,7 +200,7 @@ TEST_F(Sprint3Test, WorkerPoolNonBlockingRetryAndExhaustionToDlq) {
     cfg.retry_max_ms = 15.0;
     cfg.circuit_breaker.failure_threshold = 100; // Keep circuit closed to test retry exhaustion
 
-    WorkerPool pool(2, rabbit, provider, cfg);
+    WorkerPool pool(2, provider, cfg);
     pool.Start();
 
     EXPECT_TRUE(pool.InjectDirectTestPayload(MakePayload("retry-fail-1", "tenant-retry", 0), true));
@@ -227,12 +220,11 @@ TEST_F(Sprint3Test, WorkerPoolNonBlockingRetryAndExhaustionToDlq) {
 }
 
 TEST_F(Sprint3Test, WorkerPoolBackpressureDropsAt80PercentCapacity) {
-    RabbitClient rabbit("");
     auto provider = std::make_shared<StubProvider>(0);
 
     WorkerPoolConfig cfg;
     cfg.deque_capacity = 8; // 2 threads * 8 = 16 total capacity; 80% = 12.8 -> >12 triggers drop
-    WorkerPool pool(2, rabbit, provider, cfg);
+    WorkerPool pool(2, provider, cfg);
     // Do not start workers so queued payloads accumulate in local_caches_
 
     size_t accepted = 0;
