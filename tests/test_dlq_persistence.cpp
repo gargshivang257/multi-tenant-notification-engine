@@ -342,7 +342,7 @@ TEST_F(DlqPersistenceTest, RealRedis_ReplayBypassesDoneDedupForwardsIdempotencyK
     EXPECT_TRUE(provider->Delivered().empty());
 
     // Normal ingress MUST reject duplicate because of the 24h "done" key
-    EXPECT_EQ(gateway.Submit(msg, true), SubmitStatus::DUPLICATE);
+    EXPECT_EQ(gateway.Submit(msg, true), SubmitStatus::DUPLICATE_VALUE);
 
     // Restore provider health and replay from DLQ -> bypasses 24h "done" dedup and delivers
     provider->SetFail(false);

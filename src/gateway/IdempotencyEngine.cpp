@@ -1,3 +1,13 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <sys/time.h>
+#endif
+
 #include "gateway/IdempotencyEngine.hpp"
 #include "gateway/Logger.hpp"
 #include "gateway/MetricsEngine.hpp"
@@ -7,7 +17,6 @@
 #include <memory>
 #include <random>
 #include <thread>
-
 namespace {
 
 struct EvpMdCtxDeleter {
@@ -390,7 +399,7 @@ bool IdempotencyEngine::TryReserveLocalLru(const std::string& composite_key,
     if (it != lru_map_.end()) {
         if (now < it->second->expires_at) {
             lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
-            return false; // Duplicate within TTL (NX semantics for RESERVED or DONE)
+            return false; // Duplicate within TTL (NX semantics for RESERVED_VALUE or DONE)
         }
         // Expired entry: remove and re-insert below
         lru_list_.erase(it->second);
@@ -403,7 +412,7 @@ bool IdempotencyEngine::TryReserveLocalLru(const std::string& composite_key,
         lru_list_.pop_back();
     }
 
-    lru_list_.push_front(LruEntry{composite_key, LruState::RESERVED, now + entry_ttl});
+    lru_list_.push_front(LruEntry{composite_key, LruState::RESERVED_VALUE, now + entry_ttl});
     lru_map_[composite_key] = lru_list_.begin();
     return true;
 }
@@ -449,8 +458,8 @@ ReserveResult IdempotencyEngine::HandleRedisUnavailable(const std::string& dedup
     MetricsEngine::Instance().SetRedisFallbackActive(true);
     if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
         return TryReserveLocalLru(dedup_key, reserve_ttl_)
-                   ? ReserveResult::RESERVED
-                   : ReserveResult::DUPLICATE;
+                   ? ReserveResult::RESERVED_VALUE
+                   : ReserveResult::DUPLICATE_VALUE;
     }
     return ReserveResult::UNAVAILABLE;
 }
@@ -470,7 +479,7 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
             std::optional<bool> hook_res = hook_copy(dedup_key, ttl_seconds);
             if (hook_res.has_value()) [[likely]] {
                 MetricsEngine::Instance().SetRedisFallbackActive(false);
-                return *hook_res ? ReserveResult::RESERVED : ReserveResult::DUPLICATE;
+                return *hook_res ? ReserveResult::RESERVED_VALUE : ReserveResult::DUPLICATE_VALUE;
             }
             return HandleRedisUnavailable(dedup_key, tenant_id);
         }
@@ -505,7 +514,7 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
         reserved = true;
     }
     freeReplyObject(reply);
-    return reserved ? ReserveResult::RESERVED : ReserveResult::DUPLICATE;
+    return reserved ? ReserveResult::RESERVED_VALUE : ReserveResult::DUPLICATE_VALUE;
 }
 
 void IdempotencyEngine::Release(const std::string& dedup_key) {
@@ -575,7 +584,7 @@ bool IdempotencyEngine::TryInsert(const std::string& key, const std::string& ten
     composite_key.append(tenant_id);
     composite_key.push_back(':');
     composite_key.append(key);
-    return Reserve(composite_key, tenant_id) == ReserveResult::RESERVED;
+    return Reserve(composite_key, tenant_id) == ReserveResult::RESERVED_VALUE;
 }
 
 std::optional<std::string> IdempotencyEngine::GetCachedResponse(const std::string& key) {

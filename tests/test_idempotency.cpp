@@ -122,12 +122,12 @@ TEST_F(IdempotencyTest, SetNxExAtomicBehaviorViaHook) {
         return inserted;
     });
 
-    EXPECT_EQ(engine.Reserve("tenant-a:key-1", "tenant-a"), ReserveResult::RESERVED);
+    EXPECT_EQ(engine.Reserve("tenant-a:key-1", "tenant-a"), ReserveResult::RESERVED_VALUE);
     EXPECT_EQ(observed_key, "tenant-a:key-1");
     EXPECT_EQ(observed_ttl, 60);
 
-    EXPECT_EQ(engine.Reserve("tenant-a:key-1", "tenant-a"), ReserveResult::DUPLICATE);
-    EXPECT_EQ(engine.Reserve("tenant-b:key-1", "tenant-b"), ReserveResult::RESERVED);
+    EXPECT_EQ(engine.Reserve("tenant-a:key-1", "tenant-a"), ReserveResult::DUPLICATE_VALUE);
+    EXPECT_EQ(engine.Reserve("tenant-b:key-1", "tenant-b"), ReserveResult::RESERVED_VALUE);
     EXPECT_EQ(MetricsEngine::Instance().GetRedisDownCount(), 0u);
 }
 
@@ -203,19 +203,19 @@ TEST_F(IdempotencyTest, FailOpenLruMatchesRedisReserveReleaseConfirmSemantics) {
     EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 1);
 
     // Reserve -> NX blocks duplicate -> Release -> unblocked
-    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::RESERVED);
-    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::DUPLICATE);
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::DUPLICATE_VALUE);
     engine.Release("t1:k-rel");
-    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::RESERVED);
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::RESERVED_VALUE);
 
     // Confirm extends TTL to 24h ("done"), surviving past the 1s reserve_ttl
     engine.Confirm("t1:k-rel", std::chrono::seconds(86400));
 
     // Unconfirmed reservation expires after reserve_ttl (1s)
-    EXPECT_EQ(engine.Reserve("t1:k-exp", "t1"), ReserveResult::RESERVED);
+    EXPECT_EQ(engine.Reserve("t1:k-exp", "t1"), ReserveResult::RESERVED_VALUE);
     std::this_thread::sleep_for(std::chrono::milliseconds(1150));
-    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::DUPLICATE);
-    EXPECT_EQ(engine.Reserve("t1:k-exp", "t1"), ReserveResult::RESERVED);
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::DUPLICATE_VALUE);
+    EXPECT_EQ(engine.Reserve("t1:k-exp", "t1"), ReserveResult::RESERVED_VALUE);
 }
 
 TEST_F(IdempotencyTest, StartupConfigValidationRejectsInvalidReserveTtl) {
@@ -285,7 +285,7 @@ TEST_F(IdempotencyTest, RealRedis_SameOtpDifferentRecipientsDeliveredToBoth) {
     EXPECT_EQ(gateway.Submit(p1, true), SubmitStatus::ACCEPTED);
     EXPECT_EQ(gateway.Submit(p2, true), SubmitStatus::ACCEPTED);
     // Exact duplicate for recipient 1 must still be deduplicated
-    EXPECT_EQ(gateway.Submit(p1, true), SubmitStatus::DUPLICATE);
+    EXPECT_EQ(gateway.Submit(p1, true), SubmitStatus::DUPLICATE_VALUE);
 
     pool.GracefulShutdown(std::chrono::seconds(5));
 
@@ -555,7 +555,7 @@ TEST_F(IdempotencyTest, RealRedis_ForkKill9AfterAcceptRetryAfterReserveTtlDelive
     };
 
     // Before reserve_ttl expires, duplicate retry is suppressed
-    EXPECT_EQ(restart_gateway.Submit(retry_payload, true), SubmitStatus::DUPLICATE);
+    EXPECT_EQ(restart_gateway.Submit(retry_payload, true), SubmitStatus::DUPLICATE_VALUE);
 
     // Wait past reserve_ttl (1s), then retry -> accepted, delivered, and confirmed "done"
     std::this_thread::sleep_for(std::chrono::milliseconds(1250));
@@ -575,7 +575,7 @@ TEST_F(IdempotencyTest, RealRedis_ForkKill9AfterAcceptRetryAfterReserveTtlDelive
     EXPECT_EQ(restart_engine.GetValueForTesting(expected_redis_key), std::optional<std::string>("done"));
 
     // Confirmed "done" (24h TTL) suppresses further duplicates
-    EXPECT_EQ(restart_gateway.Submit(retry_payload, true), SubmitStatus::DUPLICATE);
+    EXPECT_EQ(restart_gateway.Submit(retry_payload, true), SubmitStatus::DUPLICATE_VALUE);
 
     restart_pool.GracefulShutdown(std::chrono::seconds(5));
     restart_engine.DeleteKeyForTesting(expected_redis_key);
@@ -794,8 +794,8 @@ TEST_F(IdempotencyTest, RealRedis_StopRestartChaosTest_FailOpenLruAndFailClosed)
     // Phase 1: Healthy Redis dedup
     const std::string key_normal = tenant + ":normal-1";
     fail_open_engine.DeleteKeyForTesting(key_normal);
-    EXPECT_EQ(fail_open_engine.Reserve(key_normal, tenant), ReserveResult::RESERVED);
-    EXPECT_EQ(fail_open_engine.Reserve(key_normal, tenant), ReserveResult::DUPLICATE);
+    EXPECT_EQ(fail_open_engine.Reserve(key_normal, tenant), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(fail_open_engine.Reserve(key_normal, tenant), ReserveResult::DUPLICATE_VALUE);
     fail_open_engine.Confirm(key_normal);
     EXPECT_EQ(fail_open_engine.GetValueForTesting(key_normal), std::optional<std::string>("done"));
 
@@ -818,12 +818,12 @@ TEST_F(IdempotencyTest, RealRedis_StopRestartChaosTest_FailOpenLruAndFailClosed)
 
     // FailOpenLRU preserves Reserve / Release / Confirm semantics while Redis is down
     const std::string key_degraded = tenant + ":degraded-1";
-    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::RESERVED);
-    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::DUPLICATE);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::DUPLICATE_VALUE);
     fail_open_engine.Release(key_degraded);
-    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::RESERVED);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::RESERVED_VALUE);
     fail_open_engine.Confirm(key_degraded);
-    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::DUPLICATE);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::DUPLICATE_VALUE);
 
     // FailClosed rejects requests while Redis is down and recovers when Redis returns
     IdempotencyEngine fail_closed_engine(
@@ -857,15 +857,15 @@ TEST_F(IdempotencyTest, RealRedis_StopRestartChaosTest_FailOpenLruAndFailClosed)
     fail_open_engine.DeleteKeyForTesting(key_recovered_open);
     fail_closed_engine.DeleteKeyForTesting(key_recovered_closed);
 
-    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::RESERVED);
+    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::RESERVED_VALUE);
     EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open), std::optional<std::string>("reserved"));
-    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::DUPLICATE);
+    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::DUPLICATE_VALUE);
     fail_open_engine.Confirm(key_recovered_open);
     EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open), std::optional<std::string>("done"));
 
-    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::RESERVED);
+    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::RESERVED_VALUE);
     EXPECT_EQ(fail_closed_engine.GetValueForTesting(key_recovered_closed), std::optional<std::string>("reserved"));
-    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::DUPLICATE);
+    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::DUPLICATE_VALUE);
 
     fail_open_engine.DeleteKeyForTesting(key_normal);
     fail_open_engine.DeleteKeyForTesting(key_recovered_open);

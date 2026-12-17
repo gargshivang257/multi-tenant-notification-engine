@@ -36,7 +36,7 @@ inline void ValidateGatewayConfig(const GatewayConfig& cfg) {
 enum class SubmitStatus {
     ACCEPTED,
     RATE_LIMITED,
-    DUPLICATE,
+    DUPLICATE_VALUE,
     BACKPRESSURE_DROPPED,
     IDEMPOTENCY_UNAVAILABLE
 };

@@ -25,8 +25,8 @@ enum class RedisFallbackPolicy {
 };
 
 enum class ReserveResult {
-    RESERVED,
-    DUPLICATE,
+    RESERVED_VALUE,
+    DUPLICATE_VALUE,
     UNAVAILABLE
 };
 
@@ -151,13 +151,13 @@ public:
 
 private:
     enum class LruState {
-        RESERVED,
+        RESERVED_VALUE,
         DONE
     };
 
     struct LruEntry {
         std::string key;
-        LruState state{LruState::RESERVED};
+        LruState state{LruState::RESERVED_VALUE};
         std::chrono::steady_clock::time_point expires_at;
     };
 

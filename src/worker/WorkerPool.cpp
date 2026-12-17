@@ -427,21 +427,21 @@ void WorkerPool::DelaySchedulerLoop() {
 void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worker_id) {
     const auto now = std::chrono::steady_clock::now();
 
-    // Terminal check 1: attempt_count >= max_attempts
-    if (payload.retry_count >= config_.max_retries) [[unlikely]] {
-        DeadLetterAndConfirm(
-            payload,
-            ErrorCategory::INVALID_PAYLOAD,
-            "Poison pill detected: attempt_count >= max_attempts");
-        return;
-    }
-
-    // Terminal check 2: message age >= max_message_age
+    // Terminal check 1: message age >= max_message_age
     if ((now - payload.enqueued_at) >= config_.max_message_age) [[unlikely]] {
         DeadLetterAndConfirm(
             payload,
             ErrorCategory::TRANSIENT_HTTP_5XX,
             "Message exceeded max_message_age");
+        return;
+    }
+
+    // Terminal check 2: attempt_count >= max_attempts
+    if (payload.retry_count >= config_.max_retries) [[unlikely]] {
+        DeadLetterAndConfirm(
+            payload,
+            ErrorCategory::INVALID_PAYLOAD,
+            "Poison pill detected: attempt_count >= max_attempts");
         return;
     }
 
@@ -503,19 +503,20 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
     NotificationPayload retry_payload = payload;
     retry_payload.retry_count += 1;
 
-    if (retry_payload.retry_count >= config_.max_retries) {
+    // Check message age before retry exhaustion
+    if ((std::chrono::steady_clock::now() - retry_payload.enqueued_at) >= config_.max_message_age) {
         DeadLetterAndConfirm(
-            retry_payload,
-            ErrorCategory::TRANSIENT_HTTP_5XX,
-            "Delivery failed and retries exhausted");
+        retry_payload,
+        ErrorCategory::TRANSIENT_HTTP_5XX,
+        "Message exceeded max_message_age");
         return;
     }
 
-    if ((std::chrono::steady_clock::now() - retry_payload.enqueued_at) >= config_.max_message_age) {
+    if (retry_payload.retry_count >= config_.max_retries) {
         DeadLetterAndConfirm(
-            retry_payload,
-            ErrorCategory::TRANSIENT_HTTP_5XX,
-            "Message exceeded max_message_age");
+        retry_payload,
+        ErrorCategory::TRANSIENT_HTTP_5XX,
+        "Delivery failed and retries exhausted");
         return;
     }
 

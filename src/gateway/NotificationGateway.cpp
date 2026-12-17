@@ -30,9 +30,9 @@ SubmitStatus NotificationGateway::Submit(NotificationPayload payload, bool is_cr
     const std::string dedup_key = idempotency_.BuildDedupKey(payload);
     payload.dedup_key = dedup_key;
     const ReserveResult reserve_res = idempotency_.Reserve(dedup_key, payload.tenant_id);
-    if (reserve_res == ReserveResult::DUPLICATE) {
+    if (reserve_res == ReserveResult::DUPLICATE_VALUE) {
         MetricsEngine::Instance().IncrementIngestionCount(payload.tenant_id, 409);
-        return SubmitStatus::DUPLICATE;
+        return SubmitStatus::DUPLICATE_VALUE;
     }
     if (reserve_res == ReserveResult::UNAVAILABLE) {
         return SubmitStatus::IDEMPOTENCY_UNAVAILABLE;
