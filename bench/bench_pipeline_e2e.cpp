@@ -2,7 +2,7 @@
 #include "gateway/IdempotencyEngine.hpp"
 #include "gateway/ShardedRateLimiter.hpp"
 #include "gateway/MetricsEngine.hpp"
-#include "worker/LockFreeDeque.hpp"
+#include "worker/WorkQueue.hpp"
 #include "agent/RoutingAgent.hpp"
 
 static void BM_Pipeline_E2E(benchmark::State& state) {
@@ -11,7 +11,7 @@ static void BM_Pipeline_E2E(benchmark::State& state) {
         return true;
     });
     ShardedRateLimiter rate_limiter(10000000.0, 1.0);
-    LockFreeDeque deque(1024);
+    BoundedWorkQueue<NotificationPayload> queue(1024);
 
     const std::string tenant = "tenant-alpha";
     const std::string body = "Your OTP secure verification login token is 4921";
@@ -31,8 +31,8 @@ static void BM_Pipeline_E2E(benchmark::State& state) {
         bool allowed = rate_limiter.AllowRequest(tenant);
         MetricsEngine::Instance().IncrementIngestionCount(tenant, (unique && allowed) ? 200 : 429);
 
-        deque.PushBack(payload);
-        auto popped = deque.PopBack();
+        queue.TryPush(payload);
+        auto popped = queue.TryPop();
         if (popped) {
             std::string_view route = RoutingAgent::Instance().DetermineOptimalRoute(*popped, 0.142);
             benchmark::DoNotOptimize(route);

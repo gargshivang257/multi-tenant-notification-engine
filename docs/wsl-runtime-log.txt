@@ -1,0 +1,55 @@
+[REDIS KERNEL] Core driver mapped. Pooled 8 connections to host cluster at 127.0.0.1:6379
+=== STARTING HIGH-THROUGHPUT MULTI-TENANT NOTIFICATION ENGINE CORE RUNTIME ===
+
+[REDIS KERNEL] Core driver mapped. Pooled 8 connections to host cluster at 127.0.0.1:6379
+[WORKER POOL] Initialized Work-Stealing Pool. Critical: 7 | Dynamic Stealing: 3
+[TELEMETRY METRICS] Asynchronous HTTP Telemetry Server live on http://localhost:8080/metrics
+
+[SIMULATION] Spawning high-contention traffic threads hitting the gateway...
+[MOCK PROVIDER] Successfully delivered payload over simulated network. Channel: SMS | Recipient: recipient@domain.com
+[MOCK PROVIDER] Successfully delivered payload over simulated network. Channel: SMS | Recipient: recipient@domain.com
+[WORKER #0][tenant-alpha] Routed message: msg-uuid-0-0 via Optimized Channel: -> [SMS_PRIORITY]
+[WORKER #1][tenant-beta] Routed message: msg-uuid-3-0 via Optimized Channel: -> [SMS_PRIORITY]
+[MOCK PROVIDER] Successfully delivered payload over simulated network. Channel: SMS | Recipient: recipient@domain.com
+[WORKER #2][tenant-beta] Routed message: msg-uuid-1-1 via Optimized Channel: -> [SMS_PRIORITY]
+[MOCK PROVIDER] Successfully delivered payload over simulated network. Channel: SMS | Recipient: recipient@domain.com
+[WORKER #3][tenant-alpha] Routed message: msg-uuid-0-1 via Optimized Channel: -> [SMS_PRIORITY]
+[MOCK PROVIDER] Successfully delivered payload over simulated network. Channel: SMS | Recipient: recipient@domain.com
+[WORKER #4][tenant-alpha] Routed message: msg-uuid-2-2 via Optimized Channel: -> [EMAIL_BULK]
+[MOCK PROVIDER] Successfully delivered payload over simulated network. Channel: SMS | Recipient: recipient@domain.com
+[WORKER #5][tenant-beta] Routed message: msg-uuid-1-2 via Optimized Channel: -> [EMAIL_BULK]
+
+[FAULT TOLERANCE TEST] Simulating a message failure to check DLQ serialization...
+[DLQ OUTPUT SANITIZED SCHEMA]:
+{"failed_message_id": "err-uuid-999", "tenant_id": "tenant-gamma", "idempotency_key": "dlq-demo-999", "channel": "EMAIL", "template_id": "alert_tpl", "recipient": "a***@domain.com", "body": "[REDACTED]", "error_category": "INVALID_PAYLOAD", "error": "demo_error", "attempt_count": 5, "retry_count": 5, "timestamp": 1797512585487}
+
+[FAULT TOLERANCE TEST] Calculating thread-isolated jitter intervals...
+   Attempt #1 Jittered Backoff Window calculated: 124ms
+   Attempt #2 Jittered Backoff Window calculated: 287ms
+   Attempt #3 Jittered Backoff Window calculated: 666ms
+
+=== PRODUCTION METRICS MATRIX SYSTEM REPORT ===
+queue_depth: 0
+notification_idempotency_redis_down_total: 0
+redis_fallback_active: 0
+notification_ingestion_rate_total{tenant="tenant-alpha", status="2xx"}: 3
+notification_ingestion_rate_total{tenant="tenant-alpha", status="409"}: 10
+notification_ingestion_rate_total{tenant="tenant-alpha", status="429"}: 27
+notification_ingestion_rate_total{tenant="tenant-alpha", status="503"}: 0
+notification_ingestion_rate_total{tenant="tenant-alpha", status="5xx"}: 0
+notification_ingestion_rate_total{tenant="tenant-beta", status="2xx"}: 3
+notification_ingestion_rate_total{tenant="tenant-beta", status="409"}: 11
+notification_ingestion_rate_total{tenant="tenant-beta", status="429"}: 26
+notification_ingestion_rate_total{tenant="tenant-beta", status="503"}: 0
+notification_ingestion_rate_total{tenant="tenant-beta", status="5xx"}: 0
+notification_delivery_latency_seconds (average): 0.00587003s
+================================================
+
+
+[PROMETHEUS TELEMETRY] HTTP Exporter live on http://localhost:8080/metrics
+[PROMETHEUS TELEMETRY] Press Ctrl+C (SIGINT/SIGTERM) to gracefully drain and terminate runtime...
+
+[TEARDOWN] Gracefully draining in-flight messages and tearing down network interfaces...
+[WORKER POOL] Signaling all execution loops for defensive teardown...
+[TELEMETRY METRICS] Telemetry Server shutdown complete.
+=== CORE ENGINE RUNTIME TEST EXECUTION SUCCESSFUL ===

@@ -649,7 +649,7 @@
   },
   "timepicker": {},
   "timezone": "",
-  "title": "Multi-Tenant Notification Engine",
+  "title": "High-Throughput Multi-Tenant Notification Engine",
   "uid": "notification-engine",
   "version": 1,
   "weekStart": ""

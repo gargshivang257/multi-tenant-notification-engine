@@ -37,17 +37,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git libssl-dev libhiredis-dev
 
-      - name: Build and install AMQP-CPP
-        run: |
-          git clone --depth 1 --branch v4.3.26 https://github.com/CopernicaMarketingSoftware/AMQP-CPP.git /tmp/AMQP-CPP
-          cmake -S /tmp/AMQP-CPP -B /tmp/AMQP-CPP/build -G Ninja \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-            -DAMQP-CPP_BUILD_SHARED=OFF \
-            -DAMQP-CPP_LINUX_TCP=ON
-          cmake --build /tmp/AMQP-CPP/build
-          sudo cmake --install /tmp/AMQP-CPP/build
-
       - name: Configure CMake
         run: |
           cmake -S . -B build -G Ninja \
@@ -100,17 +89,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git libssl-dev libhiredis-dev
-
-      - name: Build and install AMQP-CPP
-        run: |
-          git clone --depth 1 --branch v4.3.26 https://github.com/CopernicaMarketingSoftware/AMQP-CPP.git /tmp/AMQP-CPP
-          cmake -S /tmp/AMQP-CPP -B /tmp/AMQP-CPP/build -G Ninja \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DAMQP-CPP_BUILD_SHARED=OFF \
-            -DAMQP-CPP_LINUX_TCP=ON
-          cmake --build /tmp/AMQP-CPP/build
-          sudo cmake --install /tmp/AMQP-CPP/build
 
       - name: Configure CMake (${{ matrix.name }})
         run: |

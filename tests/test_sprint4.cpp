@@ -3,7 +3,6 @@
 #include "gateway/ShardedRateLimiter.hpp"
 #include "gateway/TelemetryServer.hpp"
 #include "providers/NotificationProvider.hpp"
-#include "queue/RabbitClient.hpp"
 #include "worker/DlqManager.hpp"
 #include "worker/WorkerPool.hpp"
 
@@ -148,12 +147,11 @@ TEST_F(Sprint4Test, PerTenantNoisyNeighborIsolation) {
 }
 
 TEST_F(Sprint4Test, GracefulShutdownDrainsAllInFlightMessages) {
-    RabbitClient disconnected_rabbit("");
     auto provider = std::make_shared<CountingProvider>();
 
     WorkerPoolConfig cfg;
     cfg.deque_capacity = 256;
-    WorkerPool pool(4, disconnected_rabbit, provider, cfg);
+    WorkerPool pool(4, provider, cfg);
     pool.Start();
 
     constexpr int kTotal = 50;
@@ -167,20 +165,19 @@ TEST_F(Sprint4Test, GracefulShutdownDrainsAllInFlightMessages) {
     // New work must be rejected after GracefulShutdown begins
     EXPECT_FALSE(pool.EnqueuePayload(MakeSprint4Payload("after-shutdown"), true));
 
-    // Zero messages lost: all 50 processed, 0 routed to DLQ
+    // All 50 submitted messages accounted for: all 50 processed, 0 routed to DLQ
     EXPECT_EQ(provider->CallCount(), kTotal);
     EXPECT_EQ(pool.GetDlqManager().GetTotalRoutedCount(), 0u);
     EXPECT_EQ(pool.GetTotalQueueDepth(), 0u);
 }
 
 TEST_F(Sprint4Test, GracefulShutdownTimeoutRoutesRemainingToDlq) {
-    RabbitClient disconnected_rabbit("");
     // Slow provider so 0s drain timeout expires with payloads still in-flight/queued
     auto provider = std::make_shared<CountingProvider>(std::chrono::milliseconds(30));
 
     WorkerPoolConfig cfg;
     cfg.deque_capacity = 256;
-    WorkerPool pool(2, disconnected_rabbit, provider, cfg);
+    WorkerPool pool(2, provider, cfg);
     pool.Start();
 
     constexpr int kTotal = 30;
@@ -197,7 +194,7 @@ TEST_F(Sprint4Test, GracefulShutdownTimeoutRoutesRemainingToDlq) {
     uint64_t dlq_count = pool.GetDlqManager().GetTotalRoutedCount();
     int processed = provider->CallCount();
 
-    // Zero messages lost: every enqueued message was either processed or routed to DLQ
+    // All enqueued messages accounted for: every enqueued message was either processed or routed to DLQ
     EXPECT_EQ(static_cast<uint64_t>(processed) + dlq_count, static_cast<uint64_t>(enqueued));
     EXPECT_GT(dlq_count, 0u);
 

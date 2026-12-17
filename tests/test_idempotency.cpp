@@ -1,8 +1,85 @@
 #include <gtest/gtest.h>
 #include "gateway/IdempotencyEngine.hpp"
+#include "gateway/Logger.hpp"
 #include "gateway/MetricsEngine.hpp"
+#include "gateway/NotificationGateway.hpp"
+#include "gateway/ShardedRateLimiter.hpp"
+#include "providers/NotificationProvider.hpp"
+#include "worker/WorkerPool.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <csignal>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+class RecordingProvider : public NotificationProvider {
+public:
+    std::string Name() const override { return "recording_provider"; }
+
+    bool Send(const NotificationPayload& payload) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        delivered_recipients_.push_back(payload.recipient);
+        delivered_ids_.push_back(payload.message_id);
+        return true;
+    }
+
+    size_t DeliveredCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return delivered_ids_.size();
+    }
+
+    std::vector<std::string> DeliveredRecipients() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return delivered_recipients_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::string> delivered_recipients_;
+    std::vector<std::string> delivered_ids_;
+};
+
+class ScopedLogSuppressor {
+public:
+    ScopedLogSuppressor() : prev_(SafeLogger::Instance().IsEnabled()) {
+        SafeLogger::Instance().SetEnabled(false);
+    }
+    ~ScopedLogSuppressor() {
+        SafeLogger::Instance().SetEnabled(prev_);
+    }
+
+private:
+    bool prev_;
+};
+
+std::string UniqueTestTag() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+#ifndef _WIN32
+    return std::to_string(getpid()) + "-" + std::to_string(now);
+#else
+    return std::to_string(now);
+#endif
+}
 
 class IdempotencyTest : public ::testing::Test {
 protected:
@@ -10,6 +87,26 @@ protected:
         MetricsEngine::Instance().ResetForTesting();
     }
 };
+
+} // namespace
+
+TEST_F(IdempotencyTest, DedupKeyFormatWithAndWithoutClientKey) {
+    IdempotencyEngine engine(std::chrono::seconds(60), "127.0.0.1", 6399);
+
+    NotificationPayload with_key{
+        "m1", "tenant-a", "+15550001", "SMS", "Your OTP is 1234",
+        0, std::chrono::steady_clock::now(), "client-key-99", "otp_tpl"
+    };
+    EXPECT_EQ(engine.BuildDedupKey(with_key), "tenant-a:client-key-99");
+
+    NotificationPayload without_key{
+        "m2", "tenant-a", "+15550001", "SMS", "Your OTP is 1234",
+        0, std::chrono::steady_clock::now(), "", "otp_tpl"
+    };
+    const std::string expected_hash = engine.ComputeSha256("Your OTP is 1234");
+    EXPECT_EQ(engine.BuildDedupKey(without_key),
+              "tenant-a:+15550001:otp_tpl:" + expected_hash);
+}
 
 TEST_F(IdempotencyTest, SetNxExAtomicBehaviorViaHook) {
     IdempotencyEngine engine(std::chrono::seconds(60), "127.0.0.1", 6399);
@@ -25,26 +122,23 @@ TEST_F(IdempotencyTest, SetNxExAtomicBehaviorViaHook) {
         return inserted;
     });
 
-    EXPECT_TRUE(engine.TryInsert("key-1", "tenant-a"));
-    EXPECT_EQ(observed_key, "idempotency:tenant-a:key-1");
+    EXPECT_EQ(engine.Reserve("tenant-a:key-1", "tenant-a"), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(observed_key, "tenant-a:key-1");
     EXPECT_EQ(observed_ttl, 60);
 
-    // Duplicate key returns false
-    EXPECT_FALSE(engine.TryInsert("key-1", "tenant-a"));
-    // Different tenant with same key is isolated
-    EXPECT_TRUE(engine.TryInsert("key-1", "tenant-b"));
+    EXPECT_EQ(engine.Reserve("tenant-a:key-1", "tenant-a"), ReserveResult::DUPLICATE_VALUE);
+    EXPECT_EQ(engine.Reserve("tenant-b:key-1", "tenant-b"), ReserveResult::RESERVED_VALUE);
     EXPECT_EQ(MetricsEngine::Instance().GetRedisDownCount(), 0u);
 }
 
 TEST_F(IdempotencyTest, FailClosedWhenRedisDownIncrements503Metric) {
-    // Port 6399 has no Redis; FAIL_CLOSED is default
     IdempotencyEngine engine(std::chrono::seconds(60), "127.0.0.1", 6399, RedisFallbackPolicy::FAIL_CLOSED);
     engine.SetRedisHookForTesting([](const std::string&, long long) -> std::optional<bool> {
-        return std::nullopt; // Simulate Redis unavailable
+        return std::nullopt;
     });
 
-    EXPECT_FALSE(engine.TryInsert("key-1", "tenant-alpha"));
-    EXPECT_FALSE(engine.TryInsert("key-2", "tenant-alpha"));
+    EXPECT_EQ(engine.Reserve("tenant-alpha:key-1", "tenant-alpha"), ReserveResult::UNAVAILABLE);
+    EXPECT_EQ(engine.Reserve("tenant-alpha:key-2", "tenant-alpha"), ReserveResult::UNAVAILABLE);
     EXPECT_EQ(MetricsEngine::Instance().GetRedisDownCount(), 2u);
     EXPECT_EQ(MetricsEngine::Instance().GetIngestionCount("tenant-alpha", 503), 2u);
 }
@@ -59,27 +153,20 @@ TEST_F(IdempotencyTest, LocalLruFallbackDeduplicatesAndEvictsAtCapacity) {
         kCapacity
     );
     engine.SetRedisHookForTesting([](const std::string&, long long) -> std::optional<bool> {
-        return std::nullopt; // Simulate Redis unavailable
+        return std::nullopt;
     });
 
-    // Insert 3 unique keys -> all succeed, LRU size = 3
     EXPECT_TRUE(engine.TryInsert("k1", "t1"));
     EXPECT_TRUE(engine.TryInsert("k2", "t1"));
     EXPECT_TRUE(engine.TryInsert("k3", "t1"));
     EXPECT_EQ(engine.LocalCacheSize(), 3u);
 
-    // Duplicate k1 -> rejected and refreshes k1 to MRU (so k2 is now LRU)
     EXPECT_FALSE(engine.TryInsert("k1", "t1"));
-
-    // Insert k4 -> evicts k2 (LRU), capacity remains 3
     EXPECT_TRUE(engine.TryInsert("k4", "t1"));
     EXPECT_EQ(engine.LocalCacheSize(), 3u);
 
-    // k1 and k3 are still cached (rejected as duplicates)
     EXPECT_FALSE(engine.TryInsert("k1", "t1"));
     EXPECT_FALSE(engine.TryInsert("k3", "t1"));
-
-    // k2 was evicted, so it can be inserted again
     EXPECT_TRUE(engine.TryInsert("k2", "t1"));
 
     EXPECT_EQ(MetricsEngine::Instance().GetRedisDownCount(), 8u);
@@ -103,3 +190,686 @@ TEST_F(IdempotencyTest, LocalLruFallbackExpiresAfterTtl) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     EXPECT_TRUE(engine.TryInsert("exp-key", "t1"));
 }
+
+TEST_F(IdempotencyTest, FailOpenLruMatchesRedisReserveReleaseConfirmSemantics) {
+    IdempotencyEngine engine(
+        std::chrono::seconds(1),
+        "127.0.0.1",
+        6399,
+        RedisFallbackPolicy::FailOpenLRU,
+        16
+    );
+    EXPECT_FALSE(engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 1);
+
+    // Reserve -> NX blocks duplicate -> Release -> unblocked
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::DUPLICATE_VALUE);
+    engine.Release("t1:k-rel");
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::RESERVED_VALUE);
+
+    // Confirm extends TTL to 24h ("done"), surviving past the 1s reserve_ttl
+    engine.Confirm("t1:k-rel", std::chrono::seconds(86400));
+
+    // Unconfirmed reservation expires after reserve_ttl (1s)
+    EXPECT_EQ(engine.Reserve("t1:k-exp", "t1"), ReserveResult::RESERVED_VALUE);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+    EXPECT_EQ(engine.Reserve("t1:k-rel", "t1"), ReserveResult::DUPLICATE_VALUE);
+    EXPECT_EQ(engine.Reserve("t1:k-exp", "t1"), ReserveResult::RESERVED_VALUE);
+}
+
+TEST_F(IdempotencyTest, StartupConfigValidationRejectsInvalidReserveTtl) {
+    GatewayConfig equal_cfg;
+    equal_cfg.reserve_ttl = std::chrono::seconds(30);
+    equal_cfg.max_message_age = std::chrono::seconds(20);
+    equal_cfg.max_attempt_timeout = std::chrono::seconds(10);
+    EXPECT_THROW(ValidateGatewayConfig(equal_cfg), std::invalid_argument);
+
+    GatewayConfig smaller_cfg = equal_cfg;
+    smaller_cfg.reserve_ttl = std::chrono::seconds(25);
+    EXPECT_THROW(ValidateGatewayConfig(smaller_cfg), std::invalid_argument);
+
+    IdempotencyEngine engine(std::chrono::seconds(30), "127.0.0.1", 6399);
+    ShardedRateLimiter limiter(100.0, 1.0);
+    WorkerPool pool(1);
+    EXPECT_THROW(
+        NotificationGateway(equal_cfg, engine, limiter, pool),
+        std::invalid_argument);
+
+    GatewayConfig valid_cfg = equal_cfg;
+    valid_cfg.reserve_ttl = std::chrono::seconds(31);
+    EXPECT_NO_THROW(ValidateGatewayConfig(valid_cfg));
+    EXPECT_NO_THROW(NotificationGateway(valid_cfg, engine, limiter, pool));
+}
+
+// ============================================================================
+// Real Redis (localhost:6379) Step 3 Integration Tests
+// ============================================================================
+
+TEST_F(IdempotencyTest, RealRedis_SameOtpDifferentRecipientsDeliveredToBoth) {
+    ScopedLogSuppressor suppress;
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(30);
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.max_attempt_timeout = std::chrono::seconds(10);
+    cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    IdempotencyEngine engine(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-otp-" + tag;
+    const std::string otp_body = "Your verification OTP is 847291";
+
+    NotificationPayload p1{"msg-otp-1", tenant, "+15550001", "SMS", otp_body, 0,
+                           std::chrono::steady_clock::now(), "", "otp_login"};
+    NotificationPayload p2{"msg-otp-2", tenant, "+15550002", "SMS", otp_body, 0,
+                           std::chrono::steady_clock::now(), "", "otp_login"};
+    const std::string key1 = engine.BuildDedupKey(p1);
+    const std::string key2 = engine.BuildDedupKey(p2);
+    engine.DeleteKeyForTesting(key1);
+    engine.DeleteKeyForTesting(key2);
+
+    ShardedRateLimiter limiter(1000.0, 1.0);
+    limiter.SetTenantQuota(tenant, 100.0, 100.0);
+    auto provider = std::make_shared<RecordingProvider>();
+
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.idempotency_engine = &engine;
+    wp_cfg.confirm_ttl = cfg.confirm_ttl;
+    WorkerPool pool(2, provider, wp_cfg);
+    pool.Start();
+
+    NotificationGateway gateway(cfg, engine, limiter, pool);
+
+    EXPECT_EQ(gateway.Submit(p1, true), SubmitStatus::ACCEPTED);
+    EXPECT_EQ(gateway.Submit(p2, true), SubmitStatus::ACCEPTED);
+    // Exact duplicate for recipient 1 must still be deduplicated
+    EXPECT_EQ(gateway.Submit(p1, true), SubmitStatus::DUPLICATE_VALUE);
+
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    EXPECT_EQ(provider->DeliveredCount(), 2u);
+    auto recipients = provider->DeliveredRecipients();
+    std::set<std::string> recipient_set(recipients.begin(), recipients.end());
+    EXPECT_TRUE(recipient_set.contains("+15550001"));
+    EXPECT_TRUE(recipient_set.contains("+15550002"));
+
+    EXPECT_EQ(engine.GetValueForTesting(key1), std::optional<std::string>("done"));
+    EXPECT_EQ(engine.GetValueForTesting(key2), std::optional<std::string>("done"));
+
+    engine.DeleteKeyForTesting(key1);
+    engine.DeleteKeyForTesting(key2);
+}
+
+TEST_F(IdempotencyTest, RealRedis_RateLimitedRetryDeliveredWithoutTouchingRedisOn429) {
+    ScopedLogSuppressor suppress;
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(30);
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.max_attempt_timeout = std::chrono::seconds(10);
+    cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    IdempotencyEngine engine(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-rl-" + tag;
+
+    NotificationPayload drain_token{
+        "msg-rl-0", tenant, "+15550010", "SMS", "warm", 0,
+        std::chrono::steady_clock::now(), "rl-warm-" + tag, "tpl"
+    };
+    NotificationPayload target{
+        "msg-rl-1", tenant, "+15550011", "SMS", "Retry me after 429", 0,
+        std::chrono::steady_clock::now(), "rl-target-" + tag, "tpl"
+    };
+    const std::string warm_key = engine.BuildDedupKey(drain_token);
+    const std::string target_key = engine.BuildDedupKey(target);
+    engine.DeleteKeyForTesting(warm_key);
+    engine.DeleteKeyForTesting(target_key);
+
+    // Bucket burst = 1.0, refill = 10 tps (~100ms per token)
+    ShardedRateLimiter limiter(1000.0, 1.0);
+    limiter.SetTenantQuota(tenant, 10.0, 1.0);
+
+    auto provider = std::make_shared<RecordingProvider>();
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.idempotency_engine = &engine;
+    wp_cfg.confirm_ttl = cfg.confirm_ttl;
+    WorkerPool pool(2, provider, wp_cfg);
+    pool.Start();
+
+    NotificationGateway gateway(cfg, engine, limiter, pool);
+
+    // Consume the single burst token
+    EXPECT_EQ(gateway.Submit(drain_token, true), SubmitStatus::ACCEPTED);
+
+    // Next submission must be rejected with RATE_LIMITED without touching Redis
+    const uint64_t redis_cmds_before_429 = engine.RedisCommandCount();
+    EXPECT_EQ(gateway.Submit(target, true), SubmitStatus::RATE_LIMITED);
+    EXPECT_EQ(engine.RedisCommandCount(), redis_cmds_before_429);
+    EXPECT_FALSE(engine.GetValueForTesting(target_key).has_value());
+
+    // Wait for token refill, then retry -> must reserve, enqueue, deliver, and confirm
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    EXPECT_EQ(gateway.Submit(target, true), SubmitStatus::ACCEPTED);
+
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    EXPECT_EQ(provider->DeliveredCount(), 2u);
+    EXPECT_EQ(engine.GetValueForTesting(target_key), std::optional<std::string>("done"));
+
+    engine.DeleteKeyForTesting(warm_key);
+    engine.DeleteKeyForTesting(target_key);
+}
+
+TEST_F(IdempotencyTest, RealRedis_FullQueueRejectedReleasesReservationAndRetryDelivers) {
+    ScopedLogSuppressor suppress;
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(30);
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.max_attempt_timeout = std::chrono::seconds(10);
+    cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    IdempotencyEngine engine(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-fq-" + tag;
+
+    NotificationPayload filler1{
+        "msg-fq-fill-1", tenant, "+15550020", "SMS", "fill-1", 0,
+        std::chrono::steady_clock::now(), "fq-fill-1-" + tag, "tpl"
+    };
+    NotificationPayload filler2{
+        "msg-fq-fill-2", tenant, "+15550021", "SMS", "fill-2", 0,
+        std::chrono::steady_clock::now(), "fq-fill-2-" + tag, "tpl"
+    };
+    NotificationPayload target{
+        "msg-fq-target", tenant, "+15550022", "SMS", "Full queue retry target", 0,
+        std::chrono::steady_clock::now(), "fq-target-" + tag, "tpl"
+    };
+
+    const std::string fill1_key = engine.BuildDedupKey(filler1);
+    const std::string fill2_key = engine.BuildDedupKey(filler2);
+    const std::string target_key = engine.BuildDedupKey(target);
+    engine.DeleteKeyForTesting(fill1_key);
+    engine.DeleteKeyForTesting(fill2_key);
+    engine.DeleteKeyForTesting(target_key);
+
+    ShardedRateLimiter limiter(1000.0, 1.0);
+    limiter.SetTenantQuota(tenant, 1000.0, 1000.0);
+
+    auto provider = std::make_shared<RecordingProvider>();
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.deque_capacity = 2; // Total capacity = 2 -> depth 2 triggers 80% backpressure
+    wp_cfg.idempotency_engine = &engine;
+    wp_cfg.confirm_ttl = cfg.confirm_ttl;
+    WorkerPool pool(1, provider, wp_cfg);
+    // Do not start workers yet so queued items fill the queue deterministically.
+
+    NotificationGateway gateway(cfg, engine, limiter, pool);
+
+    // Fill 1 of 2 slots first
+    EXPECT_EQ(gateway.Submit(filler1, true), SubmitStatus::ACCEPTED);
+
+    // Simulate concurrent queue saturation after Reserve succeeds and before EnqueuePayload:
+    // filler2 takes the 2nd slot, so target's EnqueuePayload fails and must DEL target_key.
+    gateway.SetAfterReserveHookForTesting([&]() {
+        EXPECT_EQ(engine.GetValueForTesting(target_key), std::optional<std::string>("reserved"));
+        EXPECT_TRUE(pool.EnqueuePayload(filler2, true));
+    });
+    EXPECT_EQ(gateway.Submit(target, true), SubmitStatus::BACKPRESSURE_DROPPED);
+    gateway.SetAfterReserveHookForTesting(nullptr);
+
+    // Release (DEL <key>) must have cleared target_key from Redis immediately
+    EXPECT_FALSE(engine.GetValueForTesting(target_key).has_value());
+
+    // Queue is still full -> ingress backpressure rejects before Reserve as well
+    EXPECT_EQ(gateway.Submit(target, true), SubmitStatus::BACKPRESSURE_DROPPED);
+    EXPECT_FALSE(engine.GetValueForTesting(target_key).has_value());
+
+    // Start worker to drain the full queue, then retry target -> must succeed and deliver
+    pool.Start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    EXPECT_EQ(gateway.Submit(target, true), SubmitStatus::ACCEPTED);
+
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    // filler1 + filler2 + target all delivered
+    EXPECT_EQ(provider->DeliveredCount(), 3u);
+    EXPECT_EQ(engine.GetValueForTesting(target_key), std::optional<std::string>("done"));
+
+    engine.DeleteKeyForTesting(fill1_key);
+    engine.DeleteKeyForTesting(fill2_key);
+    engine.DeleteKeyForTesting(target_key);
+}
+
+#ifndef _WIN32
+TEST_F(IdempotencyTest, RealRedis_ForkKill9AfterAcceptRetryAfterReserveTtlDelivered) {
+    ScopedLogSuppressor suppress;
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-crash-" + tag;
+    const std::string idem_key = "crash-key-" + tag;
+    const std::string expected_redis_key = tenant + ":" + idem_key;
+
+    {
+        IdempotencyEngine pre_clean(std::chrono::seconds(1), "127.0.0.1", 6379);
+        ASSERT_TRUE(pre_clean.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+        pre_clean.DeleteKeyForTesting(expected_redis_key);
+    }
+
+    int pipefd[2]{-1, -1};
+    ASSERT_EQ(pipe(pipefd), 0);
+
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+
+    if (pid == 0) {
+        // Child process: accept the message (SET reserved NX EX 1) and block before delivery/confirm
+        close(pipefd[0]);
+
+        class BlockingProvider : public NotificationProvider {
+        public:
+            std::string Name() const override { return "blocking_provider"; }
+            bool Send(const NotificationPayload&) override {
+                std::this_thread::sleep_for(std::chrono::seconds(10));
+                return true;
+            }
+        };
+
+        GatewayConfig cfg;
+        cfg.reserve_ttl = std::chrono::seconds(1);
+        cfg.max_message_age = std::chrono::seconds(0);
+        cfg.max_attempt_timeout = std::chrono::seconds(0);
+        cfg.confirm_ttl = std::chrono::seconds(86400);
+
+        IdempotencyEngine child_engine(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+        ShardedRateLimiter child_limiter(1000.0, 1.0);
+        auto blocking_provider = std::make_shared<BlockingProvider>();
+
+        WorkerPoolConfig wp_cfg;
+        wp_cfg.idempotency_engine = &child_engine;
+        wp_cfg.confirm_ttl = cfg.confirm_ttl;
+        WorkerPool child_pool(1, blocking_provider, wp_cfg);
+        child_pool.Start();
+
+        NotificationGateway child_gateway(cfg, child_engine, child_limiter, child_pool);
+        NotificationPayload payload{
+            "msg-crash-1", tenant, "+15550030", "SMS", "Crash recovery payload", 0,
+            std::chrono::steady_clock::now(), idem_key, "otp_tpl"
+        };
+
+        const SubmitStatus status = child_gateway.Submit(payload, true);
+        const char signal_byte = (status == SubmitStatus::ACCEPTED) ? 'A' : 'E';
+        const ssize_t written = write(pipefd[1], &signal_byte, 1);
+        (void)written;
+        close(pipefd[1]);
+
+        while (true) {
+            pause();
+        }
+        _exit(1);
+    }
+
+    // Parent process
+    close(pipefd[1]);
+    char child_signal = '\0';
+    ASSERT_EQ(read(pipefd[0], &child_signal, 1), 1);
+    close(pipefd[0]);
+    ASSERT_EQ(child_signal, 'A');
+
+    // Simulate abrupt process crash with SIGKILL (kill -9)
+    ASSERT_EQ(kill(pid, SIGKILL), 0);
+    int wstatus = 0;
+    ASSERT_EQ(waitpid(pid, &wstatus, 0), pid);
+    ASSERT_TRUE(WIFSIGNALED(wstatus));
+    ASSERT_EQ(WTERMSIG(wstatus), SIGKILL);
+
+    // Restart: fresh engine, limiter, pool, and gateway
+    GatewayConfig restart_cfg;
+    restart_cfg.reserve_ttl = std::chrono::seconds(1);
+    restart_cfg.max_message_age = std::chrono::seconds(0);
+    restart_cfg.max_attempt_timeout = std::chrono::seconds(0);
+    restart_cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    IdempotencyEngine restart_engine(restart_cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(restart_engine.HasRedisConnection());
+    EXPECT_EQ(restart_engine.GetValueForTesting(expected_redis_key), std::optional<std::string>("reserved"));
+
+    ShardedRateLimiter restart_limiter(1000.0, 1.0);
+    auto restart_provider = std::make_shared<RecordingProvider>();
+
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.idempotency_engine = &restart_engine;
+    wp_cfg.confirm_ttl = restart_cfg.confirm_ttl;
+    WorkerPool restart_pool(1, restart_provider, wp_cfg);
+    restart_pool.Start();
+
+    NotificationGateway restart_gateway(restart_cfg, restart_engine, restart_limiter, restart_pool);
+    NotificationPayload retry_payload{
+        "msg-crash-1", tenant, "+15550030", "SMS", "Crash recovery payload", 0,
+        std::chrono::steady_clock::now(), idem_key, "otp_tpl"
+    };
+
+    // Before reserve_ttl expires, duplicate retry is suppressed
+    EXPECT_EQ(restart_gateway.Submit(retry_payload, true), SubmitStatus::DUPLICATE_VALUE);
+
+    // Wait past reserve_ttl (1s), then retry -> accepted, delivered, and confirmed "done"
+    std::this_thread::sleep_for(std::chrono::milliseconds(1250));
+    EXPECT_EQ(restart_gateway.Submit(retry_payload, true), SubmitStatus::ACCEPTED);
+
+    // Wait for worker delivery and Redis Confirm ("done") while restart_pool is still active
+    const auto confirm_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < confirm_deadline) {
+        if (restart_provider->DeliveredCount() >= 1u &&
+            restart_engine.GetValueForTesting(expected_redis_key) == std::optional<std::string>("done")) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_EQ(restart_provider->DeliveredCount(), 1u);
+    EXPECT_EQ(restart_engine.GetValueForTesting(expected_redis_key), std::optional<std::string>("done"));
+
+    // Confirmed "done" (24h TTL) suppresses further duplicates
+    EXPECT_EQ(restart_gateway.Submit(retry_payload, true), SubmitStatus::DUPLICATE_VALUE);
+
+    restart_pool.GracefulShutdown(std::chrono::seconds(5));
+    restart_engine.DeleteKeyForTesting(expected_redis_key);
+}
+
+namespace {
+
+// Test-managed TCP proxy in front of real Redis (127.0.0.1:6379) that binds an
+// ephemeral port and can simulate stopping/restarting Redis mid-run without
+// disrupting other concurrent processes on port 6379.
+class KillableRedisProxy {
+public:
+    explicit KillableRedisProxy(int upstream_port = 6379)
+        : upstream_port_(upstream_port) {}
+
+    ~KillableRedisProxy() {
+        Stop();
+    }
+
+    int Port() const noexcept { return port_; }
+
+    bool Start() {
+        if (thread_.joinable()) {
+            return true;
+        }
+        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listen_fd_ < 0) {
+            return false;
+        }
+        int opt = 1;
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port_));
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+        if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+            ::listen(listen_fd_, 32) < 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+            return false;
+        }
+
+        if (port_ == 0) {
+            sockaddr_in bound{};
+            socklen_t len = sizeof(bound);
+            if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &len) == 0) {
+                port_ = ntohs(bound.sin_port);
+            }
+        }
+
+        thread_ = std::jthread([this](std::stop_token st) { Run(st); });
+        return port_ > 0;
+    }
+
+    void Stop() {
+        if (thread_.joinable()) {
+            thread_.request_stop();
+            thread_.join();
+        }
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+        }
+    }
+
+    bool Restart() {
+        Stop();
+        return Start();
+    }
+
+private:
+    struct ConnPair {
+        int client_fd{-1};
+        int upstream_fd{-1};
+    };
+
+    static bool SendAll(int fd, const char* data, ssize_t len) {
+        ssize_t sent = 0;
+        while (sent < len) {
+            ssize_t n = ::send(fd, data + sent, static_cast<size_t>(len - sent), MSG_NOSIGNAL);
+            if (n <= 0) {
+                return false;
+            }
+            sent += n;
+        }
+        return true;
+    }
+
+    static void CloseWithReset(int fd) {
+        if (fd >= 0) {
+            struct linger lin{1, 0};
+            ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lin, sizeof(lin));
+            ::close(fd);
+        }
+    }
+
+    void Run(std::stop_token stop_token) {
+        std::vector<ConnPair> conns;
+
+        while (!stop_token.stop_requested()) {
+            std::vector<pollfd> pfds;
+            pfds.reserve(1 + conns.size() * 2);
+            pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+            for (const auto& c : conns) {
+                pfds.push_back(pollfd{c.client_fd, POLLIN, 0});
+                pfds.push_back(pollfd{c.upstream_fd, POLLIN, 0});
+            }
+
+            int rc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 15);
+            if (rc <= 0) {
+                continue;
+            }
+
+            const size_t existing_count = conns.size();
+            if (pfds[0].revents & POLLIN) {
+                int cfd = ::accept(listen_fd_, nullptr, nullptr);
+                if (cfd >= 0) {
+                    int ufd = ::socket(AF_INET, SOCK_STREAM, 0);
+                    sockaddr_in uaddr{};
+                    uaddr.sin_family = AF_INET;
+                    uaddr.sin_port = htons(static_cast<uint16_t>(upstream_port_));
+                    inet_pton(AF_INET, "127.0.0.1", &uaddr.sin_addr);
+
+                    if (ufd >= 0 && ::connect(ufd, reinterpret_cast<sockaddr*>(&uaddr), sizeof(uaddr)) == 0) {
+                        int nodelay = 1;
+                        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                        ::setsockopt(ufd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                        conns.push_back(ConnPair{cfd, ufd});
+                    } else {
+                        if (ufd >= 0) ::close(ufd);
+                        ::close(cfd);
+                    }
+                }
+            }
+
+            char buf[4096];
+            size_t conn_idx = 0;
+            for (size_t pfd_idx = 0; pfd_idx < existing_count; ++pfd_idx) {
+                bool drop = false;
+                const auto& p_client = pfds[1 + pfd_idx * 2];
+                const auto& p_up = pfds[1 + pfd_idx * 2 + 1];
+
+                if (p_client.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    drop = true;
+                } else if (p_client.revents & POLLIN) {
+                    ssize_t n = ::recv(conns[conn_idx].client_fd, buf, sizeof(buf), 0);
+                    if (n <= 0 || !SendAll(conns[conn_idx].upstream_fd, buf, n)) {
+                        drop = true;
+                    }
+                }
+
+                if (!drop) {
+                    if (p_up.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                        drop = true;
+                    } else if (p_up.revents & POLLIN) {
+                        ssize_t n = ::recv(conns[conn_idx].upstream_fd, buf, sizeof(buf), 0);
+                        if (n <= 0 || !SendAll(conns[conn_idx].client_fd, buf, n)) {
+                            drop = true;
+                        }
+                    }
+                }
+
+                if (drop) {
+                    CloseWithReset(conns[conn_idx].client_fd);
+                    CloseWithReset(conns[conn_idx].upstream_fd);
+                    conns.erase(conns.begin() + static_cast<std::ptrdiff_t>(conn_idx));
+                } else {
+                    ++conn_idx;
+                }
+            }
+        }
+
+        for (const auto& c : conns) {
+            CloseWithReset(c.client_fd);
+            CloseWithReset(c.upstream_fd);
+        }
+    }
+
+    int upstream_port_;
+    int port_{0};
+    int listen_fd_{-1};
+    std::jthread thread_;
+};
+
+} // namespace
+
+TEST_F(IdempotencyTest, RealRedis_StopRestartChaosTest_FailOpenLruAndFailClosed) {
+    ScopedLogSuppressor suppress;
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-chaos-" + tag;
+
+    {
+        IdempotencyEngine probe(std::chrono::seconds(5), "127.0.0.1", 6379);
+        ASSERT_TRUE(probe.IsRedisHealthy()) << "Real Redis at 127.0.0.1:6379 is required";
+    }
+
+    KillableRedisProxy proxy(6379);
+    ASSERT_TRUE(proxy.Start());
+    const int port = proxy.Port();
+
+    RedisReconnectConfig rcfg;
+    rcfg.connect_timeout = std::chrono::milliseconds(100);
+    rcfg.base_backoff = std::chrono::milliseconds(30);
+    rcfg.max_backoff = std::chrono::milliseconds(200);
+    rcfg.ping_interval = std::chrono::milliseconds(50);
+
+    IdempotencyEngine fail_open_engine(
+        std::chrono::seconds(1), "127.0.0.1", port, RedisFallbackPolicy::FailOpenLRU, 1000, rcfg);
+    ASSERT_TRUE(fail_open_engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 0);
+    EXPECT_NE(MetricsEngine::Instance().GeneratePrometheusFormat().find("redis_fallback_active 0"),
+              std::string::npos);
+
+    // Phase 1: Healthy Redis dedup
+    const std::string key_normal = tenant + ":normal-1";
+    fail_open_engine.DeleteKeyForTesting(key_normal);
+    EXPECT_EQ(fail_open_engine.Reserve(key_normal, tenant), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(fail_open_engine.Reserve(key_normal, tenant), ReserveResult::DUPLICATE_VALUE);
+    fail_open_engine.Confirm(key_normal);
+    EXPECT_EQ(fail_open_engine.GetValueForTesting(key_normal), std::optional<std::string>("done"));
+
+    // Phase 2: Stop Redis mid-run -> detect outage, redis_fallback_active == 1, FailOpenLRU & FailClosed
+    proxy.Stop();
+
+    const auto down_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < down_deadline) {
+        if (!fail_open_engine.IsRedisHealthy() &&
+            MetricsEngine::Instance().GetRedisFallbackActive() == 1) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    EXPECT_FALSE(fail_open_engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 1);
+    EXPECT_NE(MetricsEngine::Instance().GeneratePrometheusFormat().find("redis_fallback_active 1"),
+              std::string::npos);
+
+    // FailOpenLRU preserves Reserve / Release / Confirm semantics while Redis is down
+    const std::string key_degraded = tenant + ":degraded-1";
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::DUPLICATE_VALUE);
+    fail_open_engine.Release(key_degraded);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::RESERVED_VALUE);
+    fail_open_engine.Confirm(key_degraded);
+    EXPECT_EQ(fail_open_engine.Reserve(key_degraded, tenant), ReserveResult::DUPLICATE_VALUE);
+
+    // FailClosed rejects requests while Redis is down and recovers when Redis returns
+    IdempotencyEngine fail_closed_engine(
+        std::chrono::seconds(30), "127.0.0.1", port, RedisFallbackPolicy::FailClosed, 1000, rcfg);
+    EXPECT_FALSE(fail_closed_engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 1);
+    EXPECT_EQ(fail_closed_engine.Reserve(tenant + ":fc-down", tenant), ReserveResult::UNAVAILABLE);
+
+    // Phase 3: Restart Redis -> automatic reconnection & recovery (redis_fallback_active == 0)
+    ASSERT_TRUE(proxy.Restart());
+
+    const auto up_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < up_deadline) {
+        if (fail_open_engine.IsRedisHealthy() &&
+            fail_closed_engine.IsRedisHealthy() &&
+            MetricsEngine::Instance().GetRedisFallbackActive() == 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    EXPECT_TRUE(fail_open_engine.IsRedisHealthy());
+    EXPECT_TRUE(fail_closed_engine.IsRedisHealthy());
+    EXPECT_EQ(MetricsEngine::Instance().GetRedisFallbackActive(), 0);
+    EXPECT_NE(MetricsEngine::Instance().GeneratePrometheusFormat().find("redis_fallback_active 0"),
+              std::string::npos);
+
+    // Real Redis dedup resumes on both FailOpenLRU and FailClosed engines
+    const std::string key_recovered_open = tenant + ":recovered-open";
+    const std::string key_recovered_closed = tenant + ":recovered-closed";
+    fail_open_engine.DeleteKeyForTesting(key_recovered_open);
+    fail_closed_engine.DeleteKeyForTesting(key_recovered_closed);
+
+    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open), std::optional<std::string>("reserved"));
+    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::DUPLICATE_VALUE);
+    fail_open_engine.Confirm(key_recovered_open);
+    EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open), std::optional<std::string>("done"));
+
+    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(fail_closed_engine.GetValueForTesting(key_recovered_closed), std::optional<std::string>("reserved"));
+    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::DUPLICATE_VALUE);
+
+    fail_open_engine.DeleteKeyForTesting(key_normal);
+    fail_open_engine.DeleteKeyForTesting(key_recovered_open);
+    fail_closed_engine.DeleteKeyForTesting(key_recovered_closed);
+    proxy.Stop();
+}
+#endif
