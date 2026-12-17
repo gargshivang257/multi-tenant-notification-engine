@@ -6,10 +6,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -69,12 +67,11 @@ private:
         }
     };
 
-    void CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id);
-    void DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id);
-    void RetrySchedulerLoop(std::stop_token stop_token);
+    void WorkerLoop(size_t worker_id);
+    void RetrySchedulerLoop();
     void ProcessPayload(const NotificationPayload& payload, size_t worker_id);
     void ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay);
-    std::optional<NotificationPayload> PopReadyRetry();
+    bool PushToAnyQueueAndNotify(NotificationPayload payload, size_t preferred_start);
     bool AllLocalQueuesEmpty() const;
     bool RetryQueuesEmpty();
     void DrainRemainingToDlq();
@@ -90,7 +87,6 @@ private:
     std::unique_ptr<CircuitBreakerRegistry> cb_registry_;
     std::unique_ptr<DlqManager> dlq_manager_;
 
-    std::atomic<bool> running_{false};
     std::atomic<bool> accepting_{true};
     std::atomic<size_t> in_flight_count_{0};
     std::atomic<size_t> total_queue_depth_{0};
@@ -98,16 +94,19 @@ private:
 
     std::vector<std::jthread> workers_;
     std::jthread retry_scheduler_;
-    std::mutex pool_mutex_;
-    std::condition_variable_any cv_;
+
+    // Worker wakeup state: strictly never acquire cv_mutex_ while holding any queue mutex.
+    std::mutex cv_mutex_;
+    std::condition_variable cv_;
+    size_t pending_{0};
+    bool stop_{false};
 
     std::mutex retry_mutex_;
-    std::condition_variable_any retry_cv_;
+    std::condition_variable retry_cv_;
+    bool retry_stop_{false};
     std::priority_queue<DelayedRetryItem,
                         std::vector<DelayedRetryItem>,
                         std::greater<DelayedRetryItem>> retry_queue_;
-    std::deque<NotificationPayload> ready_retry_queue_;
-    std::atomic<bool> has_ready_retries_{false};
 
     std::vector<std::unique_ptr<BoundedWorkQueue<NotificationPayload>>> local_queues_;
 };

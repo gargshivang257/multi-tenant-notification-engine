@@ -3,6 +3,7 @@
 #include <chrono>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include "agent/RoutingAgent.hpp"
@@ -15,14 +16,6 @@
 namespace {
 
 inline void AppendNumber(std::string& dst, size_t value) {
-    char buf[32];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-    if (ec == std::errc{}) {
-        dst.append(buf, static_cast<size_t>(ptr - buf));
-    }
-}
-
-inline void AppendSignedNumber(std::string& dst, long long value) {
     char buf[32];
     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
     if (ec == std::errc{}) {
@@ -61,30 +54,29 @@ WorkerPool::~WorkerPool() {
 }
 
 void WorkerPool::Start() {
-    accepting_.store(true, std::memory_order_release);
-    if (running_.exchange(true)) {
+    if (!workers_.empty()) {
         return;
     }
 
+    accepting_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(cv_mutex_);
+        stop_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> retry_lk(retry_mutex_);
+        retry_stop_ = false;
+    }
+
     workers_.reserve(total_threads_);
-    size_t worker_id = 0;
-
-    for (size_t i = 0; i < critical_count_; ++i) {
-        workers_.emplace_back([this, worker_id](std::stop_token st) {
-            CriticalWorkerLoop(st, worker_id);
+    for (size_t worker_id = 0; worker_id < total_threads_; ++worker_id) {
+        workers_.emplace_back([this, worker_id]() {
+            WorkerLoop(worker_id);
         });
-        worker_id++;
     }
 
-    for (size_t i = 0; i < dynamic_count_; ++i) {
-        workers_.emplace_back([this, worker_id](std::stop_token st) {
-            DynamicWorkerLoop(st, worker_id);
-        });
-        worker_id++;
-    }
-
-    retry_scheduler_ = std::jthread([this](std::stop_token st) {
-        RetrySchedulerLoop(st);
+    retry_scheduler_ = std::jthread([this]() {
+        RetrySchedulerLoop();
     });
 
     std::cout << "[WORKER POOL] Initialized Work-Stealing Pool. Critical: " << critical_count_
@@ -93,21 +85,27 @@ void WorkerPool::Start() {
 
 void WorkerPool::Stop() {
     accepting_.store(false, std::memory_order_release);
-    if (running_.exchange(false)) {
-        std::cout << "[WORKER POOL] Signaling all execution loops for defensive teardown...\n";
-        for (auto& worker : workers_) {
-            worker.request_stop();
-        }
-        if (retry_scheduler_.joinable()) {
-            retry_scheduler_.request_stop();
-        }
-        cv_.notify_all();
-        retry_cv_.notify_all();
-        if (retry_scheduler_.joinable()) {
-            retry_scheduler_.join();
-        }
-        workers_.clear();
+
+    const bool had_threads = !workers_.empty() || retry_scheduler_.joinable();
+    {
+        std::lock_guard<std::mutex> lk(cv_mutex_);
+        stop_ = true;
     }
+    cv_.notify_all();
+
+    {
+        std::lock_guard<std::mutex> retry_lk(retry_mutex_);
+        retry_stop_ = true;
+    }
+    retry_cv_.notify_all();
+
+    if (had_threads) {
+        std::cout << "[WORKER POOL] Signaling all execution loops for defensive teardown...\n";
+    }
+    if (retry_scheduler_.joinable()) {
+        retry_scheduler_.join();
+    }
+    workers_.clear();
 }
 
 bool WorkerPool::AllLocalQueuesEmpty() const {
@@ -121,27 +119,28 @@ bool WorkerPool::AllLocalQueuesEmpty() const {
 
 bool WorkerPool::RetryQueuesEmpty() {
     std::lock_guard<std::mutex> lock(retry_mutex_);
-    return retry_queue_.empty() && ready_retry_queue_.empty();
+    return retry_queue_.empty();
 }
 
 void WorkerPool::DrainRemainingToDlq() {
+    size_t drained_local = 0;
     for (auto& q : local_queues_) {
         while (auto payload = q->TryPop()) {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+            ++drained_local;
             dlq_manager_->RouteToDeadLetter(
                 *payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
         }
     }
 
+    if (drained_local > 0) {
+        std::lock_guard<std::mutex> lk(cv_mutex_);
+        pending_ = (pending_ >= drained_local) ? (pending_ - drained_local) : 0;
+    }
+
     std::deque<NotificationPayload> remaining_retries;
     {
         std::lock_guard<std::mutex> lock(retry_mutex_);
-        while (!ready_retry_queue_.empty()) {
-            remaining_retries.push_back(std::move(ready_retry_queue_.front()));
-            ready_retry_queue_.pop_front();
-        }
-        has_ready_retries_.store(false, std::memory_order_release);
-
         while (!retry_queue_.empty()) {
             remaining_retries.push_back(
                 std::move(const_cast<DelayedRetryItem&>(retry_queue_.top()).payload));
@@ -158,10 +157,7 @@ void WorkerPool::DrainRemainingToDlq() {
 void WorkerPool::GracefulShutdown(std::chrono::seconds drain_timeout) {
     accepting_.store(false, std::memory_order_release);
 
-    if (running_.load(std::memory_order_acquire)) {
-        cv_.notify_all();
-        retry_cv_.notify_all();
-
+    if (!workers_.empty() || retry_scheduler_.joinable()) {
         const auto deadline = std::chrono::steady_clock::now() + drain_timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             if (AllLocalQueuesEmpty() &&
@@ -169,7 +165,7 @@ void WorkerPool::GracefulShutdown(std::chrono::seconds drain_timeout) {
                 RetryQueuesEmpty()) {
                 break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
 
@@ -198,14 +194,35 @@ bool WorkerPool::EnqueuePayload(NotificationPayload payload, bool is_critical) {
     }
 
     std::string tenant_id = payload.tenant_id;
+    // Producer path: push under worker.mutex, release it, then update pending_ under cv_mutex_.
     if (!local_queues_[target_worker]->TryPush(std::move(payload))) [[unlikely]] {
         MetricsEngine::Instance().IncrementBackpressureDrops(tenant_id);
         return false;
     }
 
     total_queue_depth_.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(cv_mutex_);
+        ++pending_;
+    }
     cv_.notify_one();
     return true;
+}
+
+bool WorkerPool::PushToAnyQueueAndNotify(NotificationPayload payload, size_t preferred_start) {
+    for (size_t offset = 0; offset < total_threads_; ++offset) {
+        size_t target = (preferred_start + offset) % total_threads_;
+        if (local_queues_[target]->TryPush(payload)) {
+            total_queue_depth_.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(cv_mutex_);
+                ++pending_;
+            }
+            cv_.notify_one();
+            return true;
+        }
+    }
+    return false;
 }
 
 void WorkerPool::ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay) {
@@ -217,61 +234,55 @@ void WorkerPool::ScheduleRetry(NotificationPayload payload, std::chrono::millise
     retry_cv_.notify_one();
 }
 
-std::optional<NotificationPayload> WorkerPool::PopReadyRetry() {
-    if (!has_ready_retries_.load(std::memory_order_acquire)) [[likely]] {
-        return std::nullopt;
-    }
-
-    std::lock_guard<std::mutex> lock(retry_mutex_);
-    if (ready_retry_queue_.empty()) {
-        has_ready_retries_.store(false, std::memory_order_release);
-        return std::nullopt;
-    }
-    NotificationPayload payload = std::move(ready_retry_queue_.front());
-    ready_retry_queue_.pop_front();
-    if (ready_retry_queue_.empty()) {
-        has_ready_retries_.store(false, std::memory_order_release);
-    }
-    return payload;
-}
-
-void WorkerPool::RetrySchedulerLoop(std::stop_token stop_token) {
-    while (!stop_token.stop_requested()) {
-        std::unique_lock<std::mutex> lock(retry_mutex_);
-        if (retry_queue_.empty()) {
-            retry_cv_.wait(lock, stop_token, [this]() {
-                return !retry_queue_.empty() || !running_.load(std::memory_order_relaxed);
-            });
-            if (stop_token.stop_requested()) {
-                break;
+void WorkerPool::RetrySchedulerLoop() {
+    size_t rr = 0;
+    while (true) {
+        std::vector<NotificationPayload> ready_batch;
+        {
+            std::unique_lock<std::mutex> lock(retry_mutex_);
+            if (retry_queue_.empty()) {
+                retry_cv_.wait(lock, [this]() {
+                    return retry_stop_ || !retry_queue_.empty();
+                });
+                if (retry_stop_) {
+                    break;
+                }
+                continue;
             }
-            continue;
-        }
 
-        auto next_ready = retry_queue_.top().ready_at;
-        auto now = std::chrono::steady_clock::now();
-        if (now < next_ready) {
-            retry_cv_.wait_until(lock, stop_token, next_ready, [this, next_ready]() {
-                return !running_.load(std::memory_order_relaxed) ||
-                       (!retry_queue_.empty() && retry_queue_.top().ready_at < next_ready);
-            });
-            if (stop_token.stop_requested()) {
-                break;
+            auto next_ready = retry_queue_.top().ready_at;
+            auto now = std::chrono::steady_clock::now();
+            if (now < next_ready) {
+                retry_cv_.wait_until(lock, next_ready, [this, next_ready]() {
+                    return retry_stop_ ||
+                           (!retry_queue_.empty() && retry_queue_.top().ready_at < next_ready);
+                });
+                if (retry_stop_) {
+                    break;
+                }
+                now = std::chrono::steady_clock::now();
             }
-            now = std::chrono::steady_clock::now();
+
+            while (!retry_queue_.empty() && retry_queue_.top().ready_at <= now) {
+                ready_batch.push_back(
+                    std::move(const_cast<DelayedRetryItem&>(retry_queue_.top()).payload));
+                retry_queue_.pop();
+            }
+
+            if (!ready_batch.empty()) {
+                in_flight_count_.fetch_add(ready_batch.size(), std::memory_order_acq_rel);
+            }
         }
 
-        bool moved_any = false;
-        while (!retry_queue_.empty() && retry_queue_.top().ready_at <= now) {
-            ready_retry_queue_.push_back(std::move(const_cast<DelayedRetryItem&>(retry_queue_.top()).payload));
-            retry_queue_.pop();
-            moved_any = true;
-        }
-
-        if (moved_any) {
-            has_ready_retries_.store(true, std::memory_order_release);
-            lock.unlock();
-            cv_.notify_all();
+        if (!ready_batch.empty()) {
+            const size_t batch_size = ready_batch.size();
+            for (auto& payload : ready_batch) {
+                if (!PushToAnyQueueAndNotify(payload, rr++)) {
+                    dlq_manager_->RouteToDeadLetter(
+                        payload, ErrorCategory::TRANSIENT_HTTP_5XX, "retry_queue_full");
+                }
+            }
+            in_flight_count_.fetch_sub(batch_size, std::memory_order_release);
         }
     }
 }
@@ -340,100 +351,49 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
     ScheduleRetry(std::move(retry_payload), delay);
 }
 
-void WorkerPool::CriticalWorkerLoop(std::stop_token stop_token, size_t worker_id) {
-    while (!stop_token.stop_requested()) {
-        std::optional<NotificationPayload> payload = local_queues_[worker_id]->TryPop();
-        if (payload) {
-            total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
-        }
-
-        if (!payload) {
-            payload = PopReadyRetry();
-        }
-
-        if (!payload && accepting_.load(std::memory_order_acquire)) {
-            auto network_payload = client_.ConsumeMessage("critical-priority");
-            if (network_payload) [[likely]] {
-                payload = std::move(*network_payload);
-                payload->enqueued_at = std::chrono::steady_clock::now();
+void WorkerPool::WorkerLoop(size_t worker_id) {
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(cv_mutex_);
+            cv_.wait(lk, [this]() { return stop_ || pending_ > 0; });
+            if (stop_ || pending_ == 0) {
+                return;
             }
+            --pending_;
         }
 
-        if (payload) [[likely]] {
-            in_flight_count_.fetch_add(1, std::memory_order_acq_rel);
-            ProcessPayload(*payload, worker_id);
-            in_flight_count_.fetch_sub(1, std::memory_order_release);
-        } else {
-            std::unique_lock<std::mutex> lock(pool_mutex_);
-            cv_.wait_for(lock, stop_token, std::chrono::milliseconds(5), [this]() {
-                return !running_.load() || has_ready_retries_.load(std::memory_order_acquire);
-            });
-        }
-    }
-}
+        // Claimed one pending item; scan own queue then victims' queues (pop_back).
+        std::optional<NotificationPayload> payload;
+        while (true) {
+            payload = local_queues_[worker_id]->TryPop();
+            if (payload) {
+                break;
+            }
 
-void WorkerPool::DynamicWorkerLoop(std::stop_token stop_token, size_t worker_id) {
-    thread_local std::string steal_log_buf;
-
-    while (!stop_token.stop_requested()) {
-        std::optional<NotificationPayload> payload = local_queues_[worker_id]->TryPop();
-        if (payload) {
-            total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
-        }
-
-        if (!payload) {
-            payload = PopReadyRetry();
-        }
-
-        if (!payload) {
-            auto now = std::chrono::steady_clock::now();
-
-            for (size_t victim_id = 0; victim_id < critical_count_; ++victim_id) {
-                long long delta_t = 0;
-                payload = local_queues_[victim_id]->TryStealIf(
-                    [&](const NotificationPayload& oldest) {
-                        delta_t = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      now - oldest.enqueued_at)
-                                      .count();
-                        return delta_t > 10;
-                    });
-
-                if (payload) [[likely]] {
-                    total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
-                    if (SafeLogger::Instance().IsEnabled()) {
-                        steal_log_buf.clear();
-                        steal_log_buf.append("[SCHEDULER] Dynamic Thread #");
-                        AppendNumber(steal_log_buf, worker_id);
-                        steal_log_buf.append(" STOLE aged message ");
-                        steal_log_buf.append(payload->message_id);
-                        steal_log_buf.append(" (Latency: ");
-                        AppendSignedNumber(steal_log_buf, delta_t);
-                        steal_log_buf.append("ms) from Thread #");
-                        AppendNumber(steal_log_buf, victim_id);
-                        SafeLogger::Instance().LogLine(steal_log_buf);
-                    }
+            for (size_t offset = 1; offset < total_threads_; ++offset) {
+                size_t victim_id = (worker_id + offset) % total_threads_;
+                payload = local_queues_[victim_id]->TrySteal();
+                if (payload) {
                     break;
                 }
             }
-        }
 
-        if (!payload && accepting_.load(std::memory_order_acquire)) {
-            auto network_payload = client_.ConsumeMessage("default-priority");
-            if (network_payload) [[likely]] {
-                payload = std::move(*network_payload);
-                payload->enqueued_at = std::chrono::steady_clock::now();
+            if (payload) {
+                break;
             }
+
+            {
+                std::lock_guard<std::mutex> lk(cv_mutex_);
+                if (stop_) {
+                    return;
+                }
+            }
+            std::this_thread::yield();
         }
 
-        if (payload) [[likely]] {
-            in_flight_count_.fetch_add(1, std::memory_order_acq_rel);
-            ProcessPayload(*payload, worker_id);
-            in_flight_count_.fetch_sub(1, std::memory_order_release);
-        } else {
-            std::unique_lock<std::mutex> lock(pool_mutex_);
-            cv_.wait_for(lock, stop_token, std::chrono::milliseconds(10), [this]() {
-                return !running_.load() || has_ready_retries_.load(std::memory_order_acquire);
-            });
-        }
+        total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+        in_flight_count_.fetch_add(1, std::memory_order_acq_rel);
+        ProcessPayload(*payload, worker_id);
+        in_flight_count_.fetch_sub(1, std::memory_order_release);
     }
 }

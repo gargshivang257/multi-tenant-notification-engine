@@ -1,14 +1,19 @@
 #include <gtest/gtest.h>
+#include "gateway/Logger.hpp"
 #include "providers/NotificationProvider.hpp"
 #include "queue/RabbitClient.hpp"
 #include "worker/WorkQueue.hpp"
 #include "worker/WorkerPool.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <condition_variable>
+#include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -61,6 +66,47 @@ private:
     mutable std::mutex mutex_;
     std::unordered_set<std::string> delivered_ids_;
     std::atomic<int> duplicate_count_{0};
+};
+
+class WakeupLatencyProvider : public NotificationProvider {
+public:
+    std::string Name() const override { return "wakeup_latency_provider"; }
+
+    bool Send(const NotificationPayload&) override {
+        const auto popped_at = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            last_send_time_ = popped_at;
+            ++completed_;
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    std::chrono::steady_clock::time_point WaitForCount(uint64_t target) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&]() { return completed_ >= target; });
+        return last_send_time_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    uint64_t completed_{0};
+    std::chrono::steady_clock::time_point last_send_time_{};
+};
+
+class ScopedLogSuppressor {
+public:
+    ScopedLogSuppressor() : prev_(SafeLogger::Instance().IsEnabled()) {
+        SafeLogger::Instance().SetEnabled(false);
+    }
+    ~ScopedLogSuppressor() {
+        SafeLogger::Instance().SetEnabled(prev_);
+    }
+
+private:
+    bool prev_;
 };
 
 } // namespace
@@ -222,6 +268,7 @@ TEST(BoundedWorkQueueStressTest, ExactOnce4Producers4ConsumersAcross1200Iteratio
 }
 
 TEST(WorkerPoolWorkStealingTest, FourProducersFourWorkersExactOnceSmallCapacity) {
+    ScopedLogSuppressor suppress_logs;
     RabbitClient disconnected_rabbit("");
     auto provider = std::make_shared<ExactOnceTrackingProvider>();
 
@@ -270,4 +317,58 @@ TEST(WorkerPoolWorkStealingTest, FourProducersFourWorkersExactOnceSmallCapacity)
     for (const auto& id : accepted_ids) {
         EXPECT_TRUE(delivered.contains(id)) << "Missing accepted ID: " << id;
     }
+}
+
+TEST(WorkerPoolWakeupLatencyTest, IdleSingleWorkerP50Under100Us) {
+    ScopedLogSuppressor suppress_logs;
+    RabbitClient disconnected_rabbit("");
+    auto provider = std::make_shared<WakeupLatencyProvider>();
+
+    WorkerPoolConfig cfg;
+    cfg.deque_capacity = 64;
+    WorkerPool pool(1, disconnected_rabbit, provider, cfg);
+    pool.Start();
+
+    constexpr uint64_t kWarmup = 20;
+    constexpr uint64_t kSamples = 600;
+
+    for (uint64_t i = 0; i < kWarmup; ++i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        ASSERT_TRUE(pool.EnqueuePayload(MakePayload("warmup-" + std::to_string(i)), true));
+        provider->WaitForCount(i + 1);
+    }
+
+    std::vector<double> latencies_us;
+    latencies_us.reserve(kSamples);
+
+    for (uint64_t i = 0; i < kSamples; ++i) {
+        // Ensure the single worker has returned to cv_.wait(...) before pushing.
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        const auto t_push = std::chrono::steady_clock::now();
+        ASSERT_TRUE(pool.EnqueuePayload(
+            MakePayload("wakeup-" + std::to_string(i), t_push), true));
+        const auto t_pop = provider->WaitForCount(kWarmup + i + 1);
+        const double latency_us =
+            std::chrono::duration<double, std::micro>(t_pop - t_push).count();
+        latencies_us.push_back(latency_us);
+    }
+
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    std::sort(latencies_us.begin(), latencies_us.end());
+    const auto percentile = [&](double p) -> double {
+        const size_t idx = static_cast<size_t>(p * static_cast<double>(latencies_us.size() - 1));
+        return latencies_us[idx];
+    };
+
+    const double p50_us = percentile(0.50);
+    const double p95_us = percentile(0.95);
+    const double p99_us = percentile(0.99);
+
+    std::cout << "[WAKEUP LATENCY] samples=" << kSamples
+              << " p50=" << p50_us << " us"
+              << " p95=" << p95_us << " us"
+              << " p99=" << p99_us << " us\n";
+
+    EXPECT_LT(p50_us, 100.0);
 }
