@@ -24,8 +24,8 @@ Every mutex in the hot and background paths obeys a strict non-overlapping hiera
 
 4. **Leaf Sharded & Registry Locks (`std::shared_mutex` & CAS Atomics)**:
    - `ShardedRateLimiter::map_mutex_`, `CircuitBreakerRegistry::mutex_`, `WorkerPool::providers_mutex_`, and `MetricsEngine` maps (`tenant_mutex_`, `cb_mutex_`, `dlq_mutex_`) are leaf `std::shared_mutex` maps (shared read lock on steady-state lookups; unique lock only on lazy creation).
-   - `ShardedRateLimiter::LimiterBucket` updates `millitokens` and `last_refill_time` lock-free via CAS loops.
-   - `RedisConnectionPool` acquires pooled hiredis slots lock-free via `std::atomic<bool> in_use` CAS (`ScopedPoolSlot`), isolating reconnection/`PING` state under `health_mutex_`/`health_cv_`.
+   - `ShardedRateLimiter::LimiterBucket` updates `millitokens` and `last_refill_time` via atomic CAS loops.
+   - `RedisConnectionPool` acquires pooled hiredis slots via atomic `std::atomic<bool> in_use` CAS (`ScopedRedisSlot`), isolating reconnection/`PING` state under `health_mutex_`/`health_cv_`.
 
 ---
 
@@ -70,3 +70,21 @@ Delayed retries sitting in `delay_heap_` are **not** counted in `pending_`. Stop
 | **`FailOpenLRU` Scope** | Mirrors Redis `Reserve` (`NX` + `reserve_ttl`), `Release`, and `Confirm` (`done` + 24h TTL) in memory while `redis_fallback_active == 1`. **Single-instance only:** cannot deduplicate across multiple engine processes. |
 | **Redis Recovery Gap** | When Redis reconnects after `FailOpenLRU` degradation, **reservations held only in the local LRU are not migrated back to Redis**, so duplicate deliveries are possible across the transition boundary. |
 | **Durable DLQ & Replay** | `DlqManager` writes PII-sanitized JSON (`payload`, `tenant_id`, `idempotency_key`, `error`, `attempt_count`, `timestamp`) to Redis Streams (`XADD`) or an `fsync()`ed append-only JSONL fallback. `WorkerPool::ReplayDlq()` injects entries directly into worker queues—bypassing ingress dedup so 24h `done` keys do not block recovery—while forwarding `idempotency_key`. **Replay semantics are at-least-once.** |
+
+---
+
+## 5. Multi-Instance Consumer Group & Failover
+
+`RedisStreamConsumer` is a standalone Redis Streams consumer-group driver (exercised by `tests/test_redis_consumer_group.cpp`, and not wired as the default `src/main.cpp` entrypoint unless explicitly integrated) built over `RedisConnectionPool` / `ScopedRedisSlot`:
+
+- **Redis Streams Protocol:**
+  - `EnsureConsumerGroup()` executes `XGROUP CREATE <stream> <group> <start_id> MKSTREAM` (default `$`, with `"0"` supported for pre-populated test streams) and handles `BUSYGROUP` idempotently.
+  - `ReaderLoop()` issues `XREADGROUP GROUP <group> <consumer> COUNT <n> BLOCK <ms> STREAMS <stream> >` while respecting `WorkerPool::IsBackpressured()` and `max_in_flight`, plus periodic `XAUTOCLAIM <stream> <group> <consumer> <min_idle_ms> <cursor> COUNT <n>` (starting from `0-0`) driven by `min_idle_ms` / `reclaim_interval`.
+  - Consumed entries flow through `NotificationGateway::Submit()`, `IdempotencyEngine`, `WorkerPool`, and `DlqManager`. `XACK` is invoked **only** after a terminal outcome: delivery confirmed (`ConfirmTerminal()`), durable DLQ persistence (`DlqManager::RouteToDeadLetterDetailed()` returning `REDIS_STREAM` or `JSONL_FILE`), or `IdempotencyEngine::GetDedupState()` returning `DedupState::DONE` for an already-confirmed key.
+- **Graceful Shutdown Integration:**
+  - `RedisStreamConsumer::GracefulShutdown(drain_timeout)` calls `StopReader()` to halt new `XREADGROUP` / `XAUTOCLAIM` reads and join the reader thread **before** running the 2-phase `WorkerPool::GracefulShutdown(drain_timeout)` drain.
+  - Stream-backed entries carry `leave_pending_on_shutdown = true`; if shutdown aborts unfinished queued/delayed entries (`AbandonOrDeadLetterOnShutdown()`) or DLQ falls back to `MEMORY_ONLY`, `IdempotencyEngine::ReleaseIfReserved()` clears `"reserved"` and the entry remains unacked in the PEL for peer reclaim.
+- **Explicit Concurrency & Crash Limits:**
+  - Delivery across `SIGKILL` crashes or pauses exceeding `min_idle_ms` is **at-least-once**.
+  - Within a single live instance, `AckContext::ActiveEntryToken` tracks in-flight `entry_id`s so `XAUTOCLAIM` does not self-reclaim or double-enqueue entries already active in that instance's `WorkerPool`.
+  - Cross-instance duplicate suppression depends on Redis `"done"` state (`SET <key> done EX <confirm_ttl>`). `IdempotencyEngine::ReleaseIfReserved()` atomically clears `"reserved"` via Lua without an owner fencing token, so a stalled consumer paused past `min_idle_ms` before `Confirm()` can overlap with a reclaiming peer and produce a duplicate delivery.

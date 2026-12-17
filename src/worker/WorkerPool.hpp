@@ -93,7 +93,8 @@ private:
     void DeadLetterAndConfirm(const NotificationPayload& payload,
                               ErrorCategory category,
                               const std::string& error_detail);
-    void ConfirmTerminal(const NotificationPayload& payload);
+    void AbandonOrDeadLetterOnShutdown(const NotificationPayload& payload);
+    bool ConfirmTerminal(const NotificationPayload& payload);
     void ScheduleDelayed(NotificationPayload payload, std::chrono::milliseconds delay);
     bool PushToAnyQueueAndNotify(NotificationPayload payload, size_t preferred_start);
     bool AllLocalQueuesEmpty() const;

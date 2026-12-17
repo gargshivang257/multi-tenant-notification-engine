@@ -135,19 +135,18 @@ void WorkerPool::StopAndDrainDelayScheduler() {
         }
     }
 
-    // Push already-due items into the worker pool; dead-letter + confirm if unable to queue.
+    // Push already-due items into the worker pool; on shutdown failure, leave stream entries
+    // unacked in PEL or dead-letter + confirm non-stream items.
     size_t rr = 0;
     for (auto& payload : due_now) {
         if (!PushToAnyQueueAndNotify(payload, rr++)) {
-            DeadLetterAndConfirm(
-                payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+            AbandonOrDeadLetterOnShutdown(payload);
         }
     }
 
-    // Dead-letter any remaining future delayed items into the durable DLQ and confirm as terminal.
+    // Handle remaining future delayed items on shutdown.
     for (const auto& payload : future_items) {
-        DeadLetterAndConfirm(
-            payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+        AbandonOrDeadLetterOnShutdown(payload);
     }
 }
 
@@ -187,17 +186,40 @@ bool WorkerPool::DelayHeapEmpty() {
     return delay_heap_.empty();
 }
 
-void WorkerPool::ConfirmTerminal(const NotificationPayload& payload) {
+bool WorkerPool::ConfirmTerminal(const NotificationPayload& payload) {
     if (config_.idempotency_engine != nullptr && !payload.dedup_key.empty()) {
-        config_.idempotency_engine->Confirm(payload.dedup_key, config_.confirm_ttl);
+        return config_.idempotency_engine->Confirm(payload.dedup_key, config_.confirm_ttl);
     }
+    return true;
 }
 
 void WorkerPool::DeadLetterAndConfirm(const NotificationPayload& payload,
                                       ErrorCategory category,
                                       const std::string& error_detail) {
-    dlq_manager_->RouteToDeadLetter(payload, category, error_detail);
-    ConfirmTerminal(payload);
+    const DlqPersistResult persist_res =
+        dlq_manager_->RouteToDeadLetterDetailed(payload, category, error_detail);
+    if (payload.leave_pending_on_shutdown && persist_res == DlqPersistResult::MEMORY_ONLY) {
+        // Not persisted to a durable DLQ sink: keep stream PEL entry unacked for reclaim.
+        if (config_.idempotency_engine != nullptr && !payload.dedup_key.empty()) {
+            config_.idempotency_engine->ReleaseIfReserved(payload.dedup_key);
+        }
+        return;
+    }
+    if (ConfirmTerminal(payload) && payload.on_terminal) {
+        payload.on_terminal(true);
+    }
+}
+
+void WorkerPool::AbandonOrDeadLetterOnShutdown(const NotificationPayload& payload) {
+    if (payload.leave_pending_on_shutdown) {
+        // Stream-backed entry unfinished during shutdown: leave unacked in PEL for another instance.
+        if (config_.idempotency_engine != nullptr && !payload.dedup_key.empty()) {
+            config_.idempotency_engine->ReleaseIfReserved(payload.dedup_key);
+        }
+        return;
+    }
+    DeadLetterAndConfirm(
+        payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
 }
 
 void WorkerPool::DrainRemainingToDlq() {
@@ -207,8 +229,7 @@ void WorkerPool::DrainRemainingToDlq() {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
             MetricsEngine::Instance().DecrementQueueDepth();
             ++drained_local;
-            DeadLetterAndConfirm(
-                *payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+            AbandonOrDeadLetterOnShutdown(*payload);
         }
     }
 
@@ -356,8 +377,7 @@ void WorkerPool::ScheduleDelayed(NotificationPayload payload, std::chrono::milli
     }
 
     if (stopping) {
-        DeadLetterAndConfirm(
-            payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+        AbandonOrDeadLetterOnShutdown(payload);
         return;
     }
 
@@ -477,7 +497,9 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
             std::chrono::duration<double>(std::chrono::steady_clock::now() - enqueue_ts).count();
         MetricsEngine::Instance().RecordDeliveryLatency(dispatch_latency_s);
         breaker->RecordSuccess();
-        ConfirmTerminal(payload);
+        if (ConfirmTerminal(payload) && payload.on_terminal) {
+            payload.on_terminal(true);
+        }
 
         if (SafeLogger::Instance().IsEnabled()) {
             thread_local std::string log_buf;

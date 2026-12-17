@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 enum class ErrorCategory {
@@ -26,6 +27,8 @@ struct NotificationPayload {
     std::string dedup_key{};
     std::string provider_name{};
     std::chrono::steady_clock::time_point dispatch_enqueued_at{};
+    std::function<void(bool)> on_terminal{};
+    bool leave_pending_on_shutdown{false};
 };
 
 struct CacheEntry {
