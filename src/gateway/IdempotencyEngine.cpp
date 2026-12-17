@@ -13,9 +13,11 @@
 #include "gateway/MetricsEngine.hpp"
 #include <openssl/evp.h>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <random>
+#include <string_view>
 #include <thread>
 namespace {
 
@@ -47,50 +49,35 @@ bool PingContext(redisContext* ctx) {
     return pong;
 }
 
-class ScopedPoolSlot {
-public:
-    explicit ScopedPoolSlot(RedisConnectionPool& pool) noexcept : pool_(pool) {
-        for (int attempt = 0; attempt < 1024; ++attempt) {
-            slot_ = pool_.Acquire();
-            if (slot_ >= 0) [[likely]] {
-                return;
-            }
-            if (!pool_.IsHealthy()) {
-                return;
-            }
-            std::this_thread::yield();
-        }
-    }
-
-    ~ScopedPoolSlot() {
-        if (slot_ >= 0) {
-            pool_.Release(slot_);
-        }
-    }
-
-    ScopedPoolSlot(const ScopedPoolSlot&) = delete;
-    ScopedPoolSlot& operator=(const ScopedPoolSlot&) = delete;
-
-    int SlotIndex() const noexcept { return slot_; }
-
-    redisContext* Context() const noexcept {
-        return (slot_ >= 0) ? pool_.Get(slot_) : nullptr;
-    }
-
-    void InvalidateAndRelease() noexcept {
-        if (slot_ >= 0) {
-            int idx = slot_;
-            slot_ = -1;
-            pool_.InvalidateAndMarkUnhealthy(idx);
-        }
-    }
-
-private:
-    RedisConnectionPool& pool_;
-    int slot_{-1};
-};
-
 } // namespace
+
+ScopedRedisSlot::ScopedRedisSlot(RedisConnectionPool& pool, int max_attempts) noexcept
+    : pool_(pool) {
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        slot_ = pool_.Acquire();
+        if (slot_ >= 0) [[likely]] {
+            return;
+        }
+        if (!pool_.IsHealthy()) {
+            return;
+        }
+        std::this_thread::yield();
+    }
+}
+
+ScopedRedisSlot::~ScopedRedisSlot() {
+    if (slot_ >= 0) {
+        pool_.Release(slot_);
+    }
+}
+
+void ScopedRedisSlot::InvalidateAndRelease() noexcept {
+    if (slot_ >= 0) {
+        int idx = slot_;
+        slot_ = -1;
+        pool_.InvalidateAndMarkUnhealthy(idx);
+    }
+}
 
 RedisConnectionPool::RedisConnectionPool(const std::string& host,
                                          int port,
@@ -153,7 +140,11 @@ bool RedisConnectionPool::TryConnectSlot(size_t index, bool verify_ping) {
         return false;
     }
 
-    redisSetTimeout(ctx, tv);
+    const auto cmd_timeout = (reconnect_cfg_.command_timeout.count() > 0)
+                                 ? reconnect_cfg_.command_timeout
+                                 : reconnect_cfg_.connect_timeout;
+    struct timeval cmd_tv = ToTimeval(cmd_timeout);
+    redisSetTimeout(ctx, cmd_tv);
     if (verify_ping && !PingContext(ctx)) {
         redisFree(ctx);
         return false;
@@ -489,7 +480,7 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
         return HandleRedisUnavailable(dedup_key, tenant_id);
     }
 
-    ScopedPoolSlot scoped_conn(redis_pool_);
+    ScopedRedisSlot scoped_conn(redis_pool_);
     redisContext* ctx = scoped_conn.Context();
     if (ctx == nullptr) [[unlikely]] {
         return HandleRedisUnavailable(dedup_key, tenant_id);
@@ -524,7 +515,7 @@ void IdempotencyEngine::Release(const std::string& dedup_key) {
         return;
     }
 
-    ScopedPoolSlot scoped_conn(redis_pool_);
+    ScopedRedisSlot scoped_conn(redis_pool_);
     redisContext* ctx = scoped_conn.Context();
     if (ctx == nullptr) {
         return;
@@ -543,28 +534,34 @@ void IdempotencyEngine::Release(const std::string& dedup_key) {
     freeReplyObject(reply);
 }
 
-void IdempotencyEngine::Confirm(const std::string& dedup_key,
+bool IdempotencyEngine::Confirm(const std::string& dedup_key,
                                 std::chrono::seconds confirm_ttl) {
     if (!redis_pool_.IsHealthy()) {
         if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
             ConfirmLocalLru(dedup_key, confirm_ttl);
         }
-        return;
+        return false;
     }
 
-    ScopedPoolSlot scoped_conn(redis_pool_);
+    ScopedRedisSlot scoped_conn(redis_pool_);
     redisContext* ctx = scoped_conn.Context();
     if (ctx == nullptr) {
         if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
             ConfirmLocalLru(dedup_key, confirm_ttl);
         }
-        return;
+        return false;
     }
 
-    const long long confirm_seconds = static_cast<long long>(confirm_ttl.count());
+    const std::string confirm_seconds = std::to_string(confirm_ttl.count());
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
+    std::array<const char*, 5> argv = {
+        "SET", dedup_key.c_str(), "done", "EX", confirm_seconds.c_str()
+    };
+    const std::array<size_t, 5> argvlen = {
+        3, dedup_key.size(), 4, 2, confirm_seconds.size()
+    };
     redisReply* reply = static_cast<redisReply*>(
-        redisCommand(ctx, "SET %s done EX %lld", dedup_key.c_str(), confirm_seconds));
+        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
     if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) {
         if (reply != nullptr) {
             freeReplyObject(reply);
@@ -573,9 +570,83 @@ void IdempotencyEngine::Confirm(const std::string& dedup_key,
         if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
             ConfirmLocalLru(dedup_key, confirm_ttl);
         }
-        return;
+        return false;
+    }
+    const bool ok = (reply->type == REDIS_REPLY_STATUS && reply->str != nullptr &&
+                     std::strcmp(reply->str, "OK") == 0);
+    freeReplyObject(reply);
+    return ok;
+}
+
+IdempotencyEngine::DedupState IdempotencyEngine::GetDedupState(const std::string& dedup_key) {
+    if (!redis_pool_.IsHealthy()) {
+        return DedupState::UNAVAILABLE;
+    }
+
+    ScopedRedisSlot scoped_conn(redis_pool_);
+    redisContext* ctx = scoped_conn.Context();
+    if (ctx == nullptr) {
+        return DedupState::UNAVAILABLE;
+    }
+
+    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
+    std::array<const char*, 2> argv = {"GET", dedup_key.c_str()};
+    const std::array<size_t, 2> argvlen = {3, dedup_key.size()};
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
+    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) {
+        if (reply != nullptr) {
+            freeReplyObject(reply);
+        }
+        scoped_conn.InvalidateAndRelease();
+        return DedupState::UNAVAILABLE;
+    }
+
+    DedupState state = DedupState::MISSING;
+    if (reply->type == REDIS_REPLY_STRING && reply->str != nullptr) {
+        const std::string_view val(reply->str, reply->len);
+        state = (val == "done") ? DedupState::DONE : DedupState::RESERVED;
     }
     freeReplyObject(reply);
+    return state;
+}
+
+bool IdempotencyEngine::ReleaseIfReserved(const std::string& dedup_key) {
+    EraseLocalLru(dedup_key);
+    if (!redis_pool_.IsHealthy()) {
+        return false;
+    }
+
+    ScopedRedisSlot scoped_conn(redis_pool_);
+    redisContext* ctx = scoped_conn.Context();
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    static constexpr char kReleaseLua[] =
+        "if redis.call('GET', KEYS[1]) == 'reserved' then "
+        "return redis.call('DEL', KEYS[1]) else return 0 end";
+
+    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
+    std::array<const char*, 4> argv = {
+        "EVAL", kReleaseLua, "1", dedup_key.c_str()
+    };
+    const std::array<size_t, 4> argvlen = {
+        4, sizeof(kReleaseLua) - 1, 1, dedup_key.size()
+    };
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
+    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) {
+        if (reply != nullptr) {
+            freeReplyObject(reply);
+        }
+        scoped_conn.InvalidateAndRelease();
+        return false;
+    }
+
+    const bool deleted = (reply->type == REDIS_REPLY_INTEGER && reply->integer == 1);
+    freeReplyObject(reply);
+    return deleted;
 }
 
 bool IdempotencyEngine::TryInsert(const std::string& key, const std::string& tenant_id) {
@@ -597,7 +668,7 @@ void IdempotencyEngine::UpdateStatus(const std::string& key, const std::string& 
         return;
     }
 
-    ScopedPoolSlot scoped_conn(redis_pool_);
+    ScopedRedisSlot scoped_conn(redis_pool_);
     redisContext* ctx = scoped_conn.Context();
     if (ctx == nullptr) [[unlikely]] {
         return;
@@ -626,7 +697,7 @@ std::optional<std::string> IdempotencyEngine::GetValueForTesting(const std::stri
         return std::nullopt;
     }
 
-    ScopedPoolSlot scoped_conn(redis_pool_);
+    ScopedRedisSlot scoped_conn(redis_pool_);
     redisContext* ctx = scoped_conn.Context();
     if (ctx == nullptr) {
         return std::nullopt;
@@ -656,7 +727,7 @@ void IdempotencyEngine::DeleteKeyForTesting(const std::string& key) {
         return;
     }
 
-    ScopedPoolSlot scoped_conn(redis_pool_);
+    ScopedRedisSlot scoped_conn(redis_pool_);
     redisContext* ctx = scoped_conn.Context();
     if (ctx == nullptr) {
         return;

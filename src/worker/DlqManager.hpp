@@ -29,6 +29,12 @@ struct DlqRecord {
     std::string stream_entry_id{};
 };
 
+enum class DlqPersistResult {
+    REDIS_STREAM,
+    JSONL_FILE,
+    MEMORY_ONLY
+};
+
 class DlqManager {
 public:
     explicit DlqManager(DlqConfig config);
@@ -37,6 +43,10 @@ public:
 
     static std::string ErrorCategoryToString(ErrorCategory category);
     static ErrorCategory StringToErrorCategory(const std::string& category_str);
+
+    DlqPersistResult RouteToDeadLetterDetailed(const NotificationPayload& payload,
+                                               ErrorCategory category,
+                                               const std::string& error_detail);
 
     bool RouteToDeadLetter(const NotificationPayload& payload,
                            ErrorCategory category,

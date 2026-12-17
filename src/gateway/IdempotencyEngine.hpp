@@ -35,6 +35,7 @@ struct RedisReconnectConfig {
     std::chrono::milliseconds base_backoff{50};
     std::chrono::milliseconds max_backoff{2000};
     std::chrono::milliseconds ping_interval{250};
+    std::chrono::milliseconds command_timeout{0};
 };
 
 class RedisConnectionPool {
@@ -92,6 +93,27 @@ private:
     std::jthread health_thread_;
 };
 
+class ScopedRedisSlot {
+public:
+    explicit ScopedRedisSlot(RedisConnectionPool& pool, int max_attempts = 4096) noexcept;
+    ~ScopedRedisSlot();
+
+    ScopedRedisSlot(const ScopedRedisSlot&) = delete;
+    ScopedRedisSlot& operator=(const ScopedRedisSlot&) = delete;
+
+    int SlotIndex() const noexcept { return slot_; }
+
+    redisContext* Context() const noexcept {
+        return (slot_ >= 0) ? pool_.Get(slot_) : nullptr;
+    }
+
+    void InvalidateAndRelease() noexcept;
+
+private:
+    RedisConnectionPool& pool_;
+    int slot_{-1};
+};
+
 class IdempotencyEngine {
 public:
     static constexpr size_t DEFAULT_LRU_CAPACITY = 100000;
@@ -116,14 +138,23 @@ public:
     // or <tenant>:<recipient>:<template_id>:<body_hash> when omitted.
     std::string BuildDedupKey(const NotificationPayload& payload) const;
 
+    enum class DedupState {
+        MISSING,
+        RESERVED,
+        DONE,
+        UNAVAILABLE
+    };
+
     // Lifecycle:
     //   Reserve: SET <key> reserved NX EX <reserve_ttl>
     //   Release: DEL <key>
     //   Confirm: SET <key> done EX <confirm_ttl> (24h default, no NX)
     ReserveResult Reserve(const std::string& dedup_key, const std::string& tenant_id);
     void Release(const std::string& dedup_key);
-    void Confirm(const std::string& dedup_key,
+    bool ReleaseIfReserved(const std::string& dedup_key);
+    bool Confirm(const std::string& dedup_key,
                  std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
+    DedupState GetDedupState(const std::string& dedup_key);
 
     // Compatibility helper delegating to Reserve(<tenant>:<key>, tenant_id).
     bool TryInsert(const std::string& key, const std::string& tenant_id);

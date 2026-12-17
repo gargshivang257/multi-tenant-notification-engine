@@ -3,7 +3,7 @@
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
-A multi-tenant C++20 notification delivery engine engineered with mutex-protected work-stealing queues, `cv_mutex_`-synchronized worker wakeups, Redis-backed idempotency with `FailOpenLRU`/`FailClosed` policies, per-tenant noisy-neighbor rate limiting, per-(provider, channel) circuit breakers, a non-blocking delay scheduler, durable DLQ persistence (Redis Streams / `fsync()` JSONL), and live Prometheus telemetry. Verified across **39 tests in 9 suites** under ThreadSanitizer and AddressSanitizer+UBSan, and benchmarked at **331,725 msg/s** in-process steady-state and **2,294 msg/s** sustained end-to-end against real Redis (`127.0.0.1:6379`).
+A multi-tenant C++20 notification delivery engine engineered with mutex-protected work-stealing queues, `cv_mutex_`-synchronized worker wakeups, Redis-backed idempotency with `FailOpenLRU`/`FailClosed` policies, per-tenant noisy-neighbor rate limiting, per-(provider, channel) circuit breakers, a non-blocking delay scheduler, durable DLQ persistence (Redis Streams / `fsync()` JSONL), and live Prometheus telemetry. Verified across **42 tests across 10 suites** under ThreadSanitizer and AddressSanitizer+UBSan, and benchmarked at **331,725 msg/s** in-process steady-state and **2,294 msg/s** sustained end-to-end against real Redis (`127.0.0.1:6379`).
 
 For lock ordering, wakeup invariants, 2-phase graceful shutdown, and crash-durability limits, see **[`docs/CONCURRENCY_AND_RELIABILITY.md`](docs/CONCURRENCY_AND_RELIABILITY.md)**.
 
@@ -49,8 +49,9 @@ All metrics below are directly measured on WSL2 Ubuntu (`12 × 3293.72 MHz` x86_
 | **Noisy-neighbor fairness isolation** | **100.00%** acceptance (`600/600`) for steady Tenant B at **1.20×** unloaded baseline p99 (`3.367 ms` vs `2.806 ms`) while Tenant A floods at **10×** quota (`11.99%` accepted, `8,799` rate-limited) | `engine_loadtest --scenario fairness --duration 5` ([`bench/load_test.cpp`](bench/load_test.cpp)) |
 | **Per-provider CB isolation & non-blocking retries** | Provider A outage defers Tenant A messages via `delay_heap_` without consuming `attempt_count` or degrading Provider B; recovers late with `0` DLQ; enforces `max_message_age` & 2-phase shutdown DLQ + confirm | [`Sprint3Test.ProviderAOutageDeferralRecoveryAndProviderBIsolation`](tests/test_sprint3.cpp), [`MaxMessageAgeExpiryRoutesToDlqBeforeMaxAttempts`](tests/test_sprint3.cpp), [`GracefulShutdownDeadLettersFutureDelayedItemsAndConfirmsDedup`](tests/test_sprint3.cpp) |
 | **Crash, Redis chaos & replay resilience** | `fork()` + `SIGKILL` tests prove Redis Streams DLQ persistence, `fsync()` JSONL DLQ persistence, `reserve_ttl` retry recovery, 24h `done` bypass on `ReplayDlq`, and live Redis stop/restart reconnection (`redis_fallback_active` `0 → 1 → 0`) | [`IdempotencyTest.*`](tests/test_idempotency.cpp), [`DlqPersistenceTest.*`](tests/test_dlq_persistence.cpp) |
+| **Multi-Instance Failover (Redis Streams)** | `RealRedis_MultiInstanceConsumerGroupFailover` (2 forked processes, `SIGKILL` mid-run, real Redis `127.0.0.1:6379`): **180 / 180** unique delivered, `final_xpending=0` in both runs — **TSan**: `14` reclaimed via `XAUTOCLAIM`, `0` duplicates; **ASan+UBSan**: `12` reclaimed, `1` duplicate delivery, `1` duplicate suppressed by Redis `"done"` state; plus `RealRedis_ConsumerGroupIdempotentCreationAndRestart` and `RealRedis_ConsumerGroupDeadLettersAfterRetriesAndXacks` (`3/3` `--gtest_repeat=3` passing under TSan and ASan+UBSan) | [`RedisConsumerGroupTest.*`](tests/test_redis_consumer_group.cpp), [`src/gateway/RedisStreamConsumer.hpp`](src/gateway/RedisStreamConsumer.hpp) |
 | **Live telemetry accuracy** | Real enqueue-to-delivery Prometheus histogram (`notification_delivery_latency_seconds`), live `queue_depth` gauge, and jitter-configurable `MockProvider` | [`MetricsTest.*`](tests/test_metrics.cpp), [`src/gateway/MetricsEngine.hpp`](src/gateway/MetricsEngine.hpp) |
-| **Sanitizer & full test coverage** | **39 / 39 tests across 9 suites** passing 100% under both **TSan** and **ASan+UBSan** (0 data races, 0 leaks, 0 UB) | [`tests/`](tests/) |
+| **Sanitizer & full test coverage** | **42 / 42 tests across 10 suites** passing 100% under both **TSan** and **ASan+UBSan** (0 data races, 0 leaks, 0 UB) | [`tests/`](tests/) |
 
 ---
 
@@ -114,7 +115,7 @@ sudo apt-get install -y build-essential cmake ninja-build libssl-dev libhiredis-
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target engine_tests notification_engine engine_loadtest engine_bench --parallel
 
-# Run unit & integration tests (39 tests across 9 suites)
+# Run unit & integration tests (42 tests across 10 suites)
 ctest --test-dir build --output-on-failure
 
 # Run 60s real-Redis soak test & noisy-neighbor fairness benchmark
@@ -134,5 +135,5 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 ### Sanitizers
-* **AddressSanitizer + UBSan (`-DENABLE_ASAN=ON -DENABLE_UBSAN=ON`):** Memory safety, leak detection (`detect_leaks=1`), and undefined-behavior checks (`39/39` passing).
-* **ThreadSanitizer (`-DENABLE_TSAN=ON`):** Data-race and lock-order deadlock verification (`39/39` passing).
+* **AddressSanitizer + UBSan (`-DENABLE_ASAN=ON -DENABLE_UBSAN=ON`):** Memory safety, leak detection (`detect_leaks=1`), and undefined-behavior checks (`42/42` passing).
+* **ThreadSanitizer (`-DENABLE_TSAN=ON`):** Data-race and lock-order deadlock verification (`42/42` passing).

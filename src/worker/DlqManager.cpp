@@ -23,36 +23,6 @@
 
 namespace {
 
-class ScopedDlqRedisSlot {
-public:
-    explicit ScopedDlqRedisSlot(RedisConnectionPool& pool) noexcept : pool_(pool) {
-        for (int attempt = 0; attempt < 1024; ++attempt) {
-            slot_ = pool_.Acquire();
-            if (slot_ >= 0) {
-                return;
-            }
-            std::this_thread::yield();
-        }
-    }
-
-    ~ScopedDlqRedisSlot() {
-        if (slot_ >= 0) {
-            pool_.Release(slot_);
-        }
-    }
-
-    ScopedDlqRedisSlot(const ScopedDlqRedisSlot&) = delete;
-    ScopedDlqRedisSlot& operator=(const ScopedDlqRedisSlot&) = delete;
-
-    redisContext* Context() const noexcept {
-        return (slot_ >= 0) ? pool_.Get(slot_) : nullptr;
-    }
-
-private:
-    RedisConnectionPool& pool_;
-    int slot_{-1};
-};
-
 // Minimal JSON field extractor for flat JSON objects written by DlqSanitizer / JSONL.
 std::string ExtractJsonStringField(const std::string& json, const std::string& field) {
     const std::string pattern = "\"" + field + "\":";
@@ -178,7 +148,7 @@ bool DlqManager::PersistToRedisStream(const NotificationPayload& payload,
         return false;
     }
 
-    ScopedDlqRedisSlot slot(*redis_pool_);
+    ScopedRedisSlot slot(*redis_pool_);
     redisContext* ctx = slot.Context();
     if (ctx == nullptr) {
         return false;
@@ -280,9 +250,9 @@ bool DlqManager::AppendJsonlWithFsync(const std::string& jsonl_line) {
 #endif
 }
 
-bool DlqManager::RouteToDeadLetter(const NotificationPayload& payload,
-                                   ErrorCategory category,
-                                   const std::string& error_detail) {
+DlqPersistResult DlqManager::RouteToDeadLetterDetailed(const NotificationPayload& payload,
+                                                       ErrorCategory category,
+                                                       const std::string& error_detail) {
     const int64_t timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::system_clock::now().time_since_epoch())
                                      .count();
@@ -297,10 +267,11 @@ bool DlqManager::RouteToDeadLetter(const NotificationPayload& payload,
         SafeLogger::Instance().LogLine(
             "[DLQ MANAGER] Persisted message " + payload.message_id +
             " (" + category_str + ") to Redis Stream " + config_.stream_key + ": " + error_detail);
-        return true;
+        return DlqPersistResult::REDIS_STREAM;
     }
 
     // Fallback to fsync'd append-only JSONL file + in-memory queue when Redis is not configured/available
+    bool file_ok = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         local_fallback_.push_back(DlqRecord{
@@ -312,13 +283,19 @@ bool DlqManager::RouteToDeadLetter(const NotificationPayload& payload,
             timestamp_ms,
             ""
         });
-        AppendJsonlWithFsync(sanitized_json);
+        file_ok = AppendJsonlWithFsync(sanitized_json);
     }
 
     SafeLogger::Instance().LogLine(
         "[DLQ MANAGER] Persisted message " + payload.message_id +
         " (" + category_str + ") to local DLQ fallback: " + error_detail);
-    return false;
+    return file_ok ? DlqPersistResult::JSONL_FILE : DlqPersistResult::MEMORY_ONLY;
+}
+
+bool DlqManager::RouteToDeadLetter(const NotificationPayload& payload,
+                                   ErrorCategory category,
+                                   const std::string& error_detail) {
+    return RouteToDeadLetterDetailed(payload, category, error_detail) == DlqPersistResult::REDIS_STREAM;
 }
 
 std::vector<DlqRecord> DlqManager::ReadJsonlFile(size_t max_batch) const {
@@ -342,7 +319,7 @@ std::vector<DlqRecord> DlqManager::ReadJsonlFile(size_t max_batch) const {
 
 std::vector<DlqRecord> DlqManager::ReadPersistedEntries(size_t max_batch) const {
     if (HasRedisConnection()) {
-        ScopedDlqRedisSlot slot(*redis_pool_);
+        ScopedRedisSlot slot(*redis_pool_);
         redisContext* ctx = slot.Context();
         if (ctx != nullptr) {
             redisReply* reply = nullptr;
@@ -436,7 +413,7 @@ void DlqManager::AcknowledgeReplayed(const std::vector<DlqRecord>& replayed) {
     }
 
     if (HasRedisConnection()) {
-        ScopedDlqRedisSlot slot(*redis_pool_);
+        ScopedRedisSlot slot(*redis_pool_);
         redisContext* ctx = slot.Context();
         if (ctx != nullptr) {
             std::vector<const char*> argv;
@@ -493,7 +470,7 @@ std::vector<DlqRecord> DlqManager::DrainDlq(size_t max_batch) {
 
 size_t DlqManager::GetPersistedCount() const {
     if (HasRedisConnection()) {
-        ScopedDlqRedisSlot slot(*redis_pool_);
+        ScopedRedisSlot slot(*redis_pool_);
         redisContext* ctx = slot.Context();
         if (ctx != nullptr) {
             redisReply* reply = static_cast<redisReply*>(
@@ -527,7 +504,7 @@ uint64_t DlqManager::GetTotalRoutedCount() const {
 
 void DlqManager::ClearForTesting() {
     if (HasRedisConnection()) {
-        ScopedDlqRedisSlot slot(*redis_pool_);
+        ScopedRedisSlot slot(*redis_pool_);
         redisContext* ctx = slot.Context();
         if (ctx != nullptr) {
             redisReply* reply = static_cast<redisReply*>(

@@ -59,6 +59,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_library(gateway_lib STATIC
     src/gateway/IdempotencyEngine.cpp
     src/gateway/NotificationGateway.cpp
+    src/gateway/RedisStreamConsumer.cpp
     src/gateway/ShardedRateLimiter.cpp
     src/worker/WorkerPool.cpp
     src/worker/DlqManager.cpp
@@ -102,6 +103,7 @@ add_executable(engine_tests
     tests/test_dlq_persistence.cpp
     tests/test_sprint3.cpp
     tests/test_sprint4.cpp
+    tests/test_redis_consumer_group.cpp
 )
 target_link_libraries(engine_tests PRIVATE
     gateway_lib
