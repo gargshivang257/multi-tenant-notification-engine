@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include "gateway/IdempotencyEngine.hpp"
+#include "gateway/Logger.hpp"
 #include "gateway/MetricsEngine.hpp"
 #include "providers/CircuitBreaker.hpp"
 #include "providers/NotificationProvider.hpp"
@@ -7,7 +9,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -245,4 +249,236 @@ TEST_F(Sprint3Test, WorkerPoolBackpressureDropsAt80PercentCapacity) {
 
     std::string prom = MetricsEngine::Instance().GeneratePrometheusFormat();
     EXPECT_NE(prom.find("backpressure_drops_total{tenant=\"tenant-bp\"}"), std::string::npos);
+}
+
+namespace {
+
+class ScopedLogSuppressor {
+public:
+    ScopedLogSuppressor() : prev_(SafeLogger::Instance().IsEnabled()) {
+        SafeLogger::Instance().SetEnabled(false);
+    }
+    ~ScopedLogSuppressor() {
+        SafeLogger::Instance().SetEnabled(prev_);
+    }
+private:
+    bool prev_;
+};
+
+class NamedControllableProvider : public NotificationProvider {
+public:
+    explicit NamedControllableProvider(std::string name, bool start_failing = false)
+        : name_(std::move(name)), failing_(start_failing) {}
+
+    std::string Name() const override { return name_; }
+
+    bool Send(const NotificationPayload&) override {
+        calls_.fetch_add(1, std::memory_order_relaxed);
+        const bool should_fail = failing_.load(std::memory_order_acquire);
+        if (!should_fail) {
+            std::lock_guard<std::mutex> lock(cv_mutex_);
+            ++delivered_count_;
+            cv_.notify_all();
+        } else {
+            std::lock_guard<std::mutex> lock(cv_mutex_);
+            cv_.notify_all();
+        }
+        return !should_fail;
+    }
+
+    void SetFailing(bool fail) {
+        failing_.store(fail, std::memory_order_release);
+    }
+
+    size_t DeliveredCount() const {
+        std::lock_guard<std::mutex> lock(cv_mutex_);
+        return delivered_count_;
+    }
+
+    int CallCount() const {
+        return calls_.load(std::memory_order_relaxed);
+    }
+
+    bool WaitForDeliveries(size_t target, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(cv_mutex_);
+        return cv_.wait_for(lock, timeout, [&]() { return delivered_count_ >= target; });
+    }
+
+    bool WaitForCalls(int target, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(cv_mutex_);
+        return cv_.wait_for(lock, timeout, [&]() {
+            return calls_.load(std::memory_order_relaxed) >= target;
+        });
+    }
+
+private:
+    std::string name_;
+    std::atomic<bool> failing_{false};
+    std::atomic<int> calls_{0};
+    mutable std::mutex cv_mutex_;
+    std::condition_variable cv_;
+    size_t delivered_count_{0};
+};
+
+} // namespace
+
+TEST_F(Sprint3Test, ProviderAOutageDeferralRecoveryAndProviderBIsolation) {
+    ScopedLogSuppressor log_guard;
+
+    auto provider_a = std::make_shared<NamedControllableProvider>("provider_a", true);
+    auto provider_b = std::make_shared<NamedControllableProvider>("provider_b", false);
+
+    WorkerPoolConfig cfg;
+    cfg.max_retries = 3;
+    cfg.retry_base_ms = 15.0;
+    cfg.retry_max_ms = 35.0;
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.circuit_breaker.failure_threshold = 2;
+    cfg.circuit_breaker.open_duration = std::chrono::milliseconds(80);
+    cfg.circuit_breaker.half_open_max_probes = 2;
+
+    WorkerPool pool(4, provider_a, cfg);
+    pool.RegisterProvider("provider_a", provider_a);
+    pool.RegisterProvider("provider_b", provider_b);
+    pool.Start();
+
+    auto cb_a = pool.GetCircuitBreakerRegistry().GetOrCreate("provider_a", "SMS");
+    auto cb_b = pool.GetCircuitBreakerRegistry().GetOrCreate("provider_b", "SMS");
+
+    // Enqueue Tenant A messages while Provider A is suffering an outage.
+    for (int i = 0; i < 10; ++i) {
+        auto payload = MakePayload("outage-a-" + std::to_string(i), "tenant-a");
+        payload.provider_name = "provider_a";
+        payload.enqueued_at = std::chrono::steady_clock::now();
+        ASSERT_TRUE(pool.InjectDirectTestPayload(std::move(payload), true));
+    }
+
+    // Wait until Provider A's circuit breaker trips OPEN.
+    const auto open_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < open_deadline &&
+           cb_a->GetState() != CircuitState::OPEN) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(cb_a->GetState(), CircuitState::OPEN);
+    EXPECT_EQ(cb_b->GetState(), CircuitState::CLOSED);
+
+    // While Provider A is OPEN, Tenant B (using Provider B) experiences immediate delivery and zero isolation leak.
+    const auto b_start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) {
+        auto payload = MakePayload("healthy-b-" + std::to_string(i), "tenant-b");
+        payload.provider_name = "provider_b";
+        payload.enqueued_at = std::chrono::steady_clock::now();
+        ASSERT_TRUE(pool.InjectDirectTestPayload(std::move(payload), false));
+    }
+    ASSERT_TRUE(provider_b->WaitForDeliveries(10, std::chrono::seconds(2)));
+    const auto b_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - b_start);
+    EXPECT_LT(b_elapsed.count(), 1000);
+    EXPECT_EQ(cb_b->GetState(), CircuitState::CLOSED);
+
+    // Keep Provider A down briefly so Tenant A messages hit CB-open deferrals without exhausting max_retries.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Recover Provider A within max_message_age.
+    provider_a->SetFailing(false);
+    ASSERT_TRUE(provider_a->WaitForDeliveries(10, std::chrono::seconds(8)));
+
+    EXPECT_EQ(provider_a->DeliveredCount(), 10u);
+    EXPECT_EQ(provider_b->DeliveredCount(), 10u);
+    EXPECT_EQ(pool.GetDlqManager().GetTotalRoutedCount(), 0u);
+    EXPECT_EQ(cb_a->GetState(), CircuitState::CLOSED);
+    EXPECT_EQ(cb_b->GetState(), CircuitState::CLOSED);
+
+    pool.Stop();
+}
+
+TEST_F(Sprint3Test, MaxMessageAgeExpiryRoutesToDlqBeforeMaxAttempts) {
+    ScopedLogSuppressor log_guard;
+
+    auto provider = std::make_shared<NamedControllableProvider>("age_provider", true);
+
+    WorkerPoolConfig cfg;
+    cfg.max_retries = 10; // High attempt limit so max_message_age triggers first
+    cfg.retry_base_ms = 25.0;
+    cfg.retry_max_ms = 30.0;
+    cfg.max_message_age = std::chrono::milliseconds(70);
+    cfg.circuit_breaker.failure_threshold = 100; // Keep CB closed
+
+    WorkerPool pool(2, provider, cfg);
+    pool.Start();
+
+    auto payload = MakePayload("age-expire-1", "tenant-age");
+    payload.enqueued_at = std::chrono::steady_clock::now();
+    ASSERT_TRUE(pool.InjectDirectTestPayload(std::move(payload), true));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline &&
+           pool.GetDlqManager().GetTotalRoutedCount() == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    pool.Stop();
+
+    ASSERT_EQ(pool.GetDlqManager().GetTotalRoutedCount(), 1u);
+    auto entries = pool.GetDlqManager().ReadPersistedEntries();
+    ASSERT_EQ(entries.size(), 1u);
+    EXPECT_LT(entries[0].attempt_count, cfg.max_retries);
+    EXPECT_GE(entries[0].attempt_count, 1);
+    EXPECT_EQ(entries[0].error_detail, "Message exceeded max_message_age");
+}
+
+TEST_F(Sprint3Test, GracefulShutdownDeadLettersFutureDelayedItemsAndConfirmsDedup) {
+    ScopedLogSuppressor log_guard;
+
+    IdempotencyEngine idempotency(
+        std::chrono::seconds(30), "127.0.0.1", 6379, RedisFallbackPolicy::FailOpenLRU);
+
+    auto provider = std::make_shared<NamedControllableProvider>("shutdown_delay_provider", true);
+
+    WorkerPoolConfig cfg;
+    cfg.max_retries = 5;
+    cfg.retry_base_ms = 5000.0; // Schedule first retry 5s in the future
+    cfg.retry_max_ms = 5000.0;
+    cfg.max_message_age = std::chrono::seconds(30);
+    cfg.circuit_breaker.failure_threshold = 100;
+    cfg.idempotency_engine = &idempotency;
+    cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    auto payload = MakePayload("shutdown-delay-1", "tenant-shutdown-delay");
+    payload.idempotency_key = "step6-shutdown-delay-key";
+    payload.dedup_key = idempotency.BuildDedupKey(payload);
+    payload.enqueued_at = std::chrono::steady_clock::now();
+
+    idempotency.DeleteKeyForTesting(payload.dedup_key);
+    ASSERT_EQ(idempotency.Reserve(payload.dedup_key, payload.tenant_id), ReserveResult::RESERVED);
+
+    {
+        WorkerPool pool(2, provider, cfg);
+        pool.Start();
+        ASSERT_TRUE(pool.InjectDirectTestPayload(payload, true));
+
+        // Wait for the initial send failure so the payload enters delay_heap_ with a ~5s due_time.
+        ASSERT_TRUE(provider->WaitForCalls(1, std::chrono::seconds(2)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        // Immediate graceful shutdown must stop & drain delay scheduler first,
+        // dead-lettering the future delayed item and confirming its dedup key as terminal ("done").
+        pool.GracefulShutdown(std::chrono::seconds(0));
+
+        EXPECT_EQ(pool.GetDlqManager().GetTotalRoutedCount(), 1u);
+        auto entries = pool.GetDlqManager().ReadPersistedEntries();
+        ASSERT_EQ(entries.size(), 1u);
+        EXPECT_EQ(entries[0].payload.tenant_id, "tenant-shutdown-delay");
+        EXPECT_EQ(entries[0].payload.idempotency_key, "step6-shutdown-delay-key");
+    }
+
+    if (idempotency.IsRedisHealthy()) {
+        auto val = idempotency.GetValueForTesting(payload.dedup_key);
+        ASSERT_TRUE(val.has_value());
+        EXPECT_EQ(*val, "done");
+    } else {
+        EXPECT_EQ(idempotency.Reserve(payload.dedup_key, payload.tenant_id), ReserveResult::DUPLICATE);
+    }
+
+    idempotency.DeleteKeyForTesting(payload.dedup_key);
 }

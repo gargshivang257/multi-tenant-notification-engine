@@ -95,6 +95,19 @@ size_t CircuitBreaker::GetConsecutiveFailures() const {
     return consecutive_failures_;
 }
 
+std::chrono::milliseconds CircuitBreaker::TimeUntilHalfOpen() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_ != CircuitState::OPEN) {
+        return std::chrono::milliseconds(0);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - opened_at_);
+    if (elapsed >= config_.open_duration) {
+        return std::chrono::milliseconds(0);
+    }
+    return config_.open_duration - elapsed;
+}
+
 void CircuitBreaker::EmitStateMetric(CircuitState state) const {
     if (!provider_.empty() || !channel_.empty()) {
         MetricsEngine::Instance().SetCircuitBreakerState(

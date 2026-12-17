@@ -9,8 +9,10 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "gateway/IdempotencyEngine.hpp"
@@ -24,6 +26,7 @@ struct WorkerPoolConfig {
     int32_t max_retries{3};
     double retry_base_ms{10.0};
     double retry_max_ms{250.0};
+    std::chrono::milliseconds max_message_age{std::chrono::minutes(15)};
     CircuitBreakerConfig circuit_breaker{};
     std::string dlq_fallback_path{};
     std::string dlq_redis_host{};
@@ -42,6 +45,8 @@ public:
                         std::shared_ptr<NotificationProvider> provider = nullptr,
                         WorkerPoolConfig config = {});
     ~WorkerPool();
+
+    void RegisterProvider(const std::string& name, std::shared_ptr<NotificationProvider> provider);
 
     void Start();
     void Stop();
@@ -72,23 +77,28 @@ public:
     }
 
 private:
-    struct DelayedRetryItem {
-        std::chrono::steady_clock::time_point ready_at;
+    struct DelayedItem {
+        std::chrono::steady_clock::time_point due_time;
         NotificationPayload payload;
 
-        bool operator>(const DelayedRetryItem& other) const noexcept {
-            return ready_at > other.ready_at;
+        bool operator>(const DelayedItem& other) const noexcept {
+            return due_time > other.due_time;
         }
     };
 
     void WorkerLoop(size_t worker_id);
-    void RetrySchedulerLoop();
+    void DelaySchedulerLoop();
+    std::shared_ptr<NotificationProvider> ResolveProvider(const NotificationPayload& payload) const;
     void ProcessPayload(const NotificationPayload& payload, size_t worker_id);
+    void DeadLetterAndConfirm(const NotificationPayload& payload,
+                              ErrorCategory category,
+                              const std::string& error_detail);
     void ConfirmTerminal(const NotificationPayload& payload);
-    void ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay);
+    void ScheduleDelayed(NotificationPayload payload, std::chrono::milliseconds delay);
     bool PushToAnyQueueAndNotify(NotificationPayload payload, size_t preferred_start);
     bool AllLocalQueuesEmpty() const;
-    bool RetryQueuesEmpty();
+    bool DelayHeapEmpty();
+    void StopAndDrainDelayScheduler();
     void DrainRemainingToDlq();
 
     size_t total_threads_;
@@ -96,6 +106,8 @@ private:
     size_t dynamic_count_;
     size_t total_capacity_{0};
     std::shared_ptr<NotificationProvider> provider_;
+    mutable std::shared_mutex providers_mutex_;
+    std::unordered_map<std::string, std::shared_ptr<NotificationProvider>> providers_;
     WorkerPoolConfig config_;
 
     std::unique_ptr<CircuitBreakerRegistry> cb_registry_;
@@ -107,7 +119,7 @@ private:
     std::atomic<size_t> enqueue_rr_{0};
 
     std::vector<std::jthread> workers_;
-    std::jthread retry_scheduler_;
+    std::jthread delay_scheduler_;
 
     // Worker wakeup state: strictly never acquire cv_mutex_ while holding any queue mutex.
     std::mutex cv_mutex_;
@@ -115,12 +127,13 @@ private:
     size_t pending_{0};
     bool stop_{false};
 
-    std::mutex retry_mutex_;
-    std::condition_variable retry_cv_;
-    bool retry_stop_{false};
-    std::priority_queue<DelayedRetryItem,
-                        std::vector<DelayedRetryItem>,
-                        std::greater<DelayedRetryItem>> retry_queue_;
+    // Non-blocking delay heap: guarded by delay_mutex_ / delay_cv_.
+    std::mutex delay_mutex_;
+    std::condition_variable delay_cv_;
+    bool delay_stop_{false};
+    std::priority_queue<DelayedItem,
+                        std::vector<DelayedItem>,
+                        std::greater<DelayedItem>> delay_heap_;
 
     std::vector<std::unique_ptr<BoundedWorkQueue<NotificationPayload>>> local_queues_;
 };

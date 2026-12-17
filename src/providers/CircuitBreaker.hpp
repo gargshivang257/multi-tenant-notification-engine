@@ -34,6 +34,7 @@ public:
 
     CircuitState GetState() const;
     size_t GetConsecutiveFailures() const;
+    std::chrono::milliseconds TimeUntilHalfOpen() const;
 
     const std::string& Provider() const noexcept { return provider_; }
     const std::string& Channel() const noexcept { return channel_; }

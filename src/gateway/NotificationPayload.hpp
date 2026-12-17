@@ -24,6 +24,7 @@ struct NotificationPayload {
     std::string idempotency_key{};
     std::string template_id{};
     std::string dedup_key{};
+    std::string provider_name{};
 };
 
 struct CacheEntry {

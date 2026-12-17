@@ -1,4 +1,5 @@
 #include "worker/WorkerPool.hpp"
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <iostream>
@@ -55,6 +56,27 @@ WorkerPool::~WorkerPool() {
     Stop();
 }
 
+void WorkerPool::RegisterProvider(const std::string& name,
+                                  std::shared_ptr<NotificationProvider> provider) {
+    if (!provider || name.empty()) {
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lock(providers_mutex_);
+    providers_[name] = std::move(provider);
+}
+
+std::shared_ptr<NotificationProvider> WorkerPool::ResolveProvider(
+    const NotificationPayload& payload) const {
+    if (!payload.provider_name.empty()) {
+        std::shared_lock<std::shared_mutex> lock(providers_mutex_);
+        auto it = providers_.find(payload.provider_name);
+        if (it != providers_.end()) {
+            return it->second;
+        }
+    }
+    return provider_;
+}
+
 void WorkerPool::Start() {
     if (!workers_.empty()) {
         return;
@@ -66,8 +88,8 @@ void WorkerPool::Start() {
         stop_ = false;
     }
     {
-        std::lock_guard<std::mutex> retry_lk(retry_mutex_);
-        retry_stop_ = false;
+        std::lock_guard<std::mutex> delay_lk(delay_mutex_);
+        delay_stop_ = false;
     }
 
     workers_.reserve(total_threads_);
@@ -77,35 +99,76 @@ void WorkerPool::Start() {
         });
     }
 
-    retry_scheduler_ = std::jthread([this]() {
-        RetrySchedulerLoop();
+    delay_scheduler_ = std::jthread([this]() {
+        DelaySchedulerLoop();
     });
 
     std::cout << "[WORKER POOL] Initialized Work-Stealing Pool. Critical: " << critical_count_
               << " | Dynamic Stealing: " << dynamic_count_ << "\n";
 }
 
+void WorkerPool::StopAndDrainDelayScheduler() {
+    // Step 1 of strict shutdown order: stop and join the delay scheduler first.
+    {
+        std::lock_guard<std::mutex> delay_lk(delay_mutex_);
+        delay_stop_ = true;
+    }
+    delay_cv_.notify_one();
+
+    if (delay_scheduler_.joinable()) {
+        delay_scheduler_.join();
+    }
+
+    std::vector<NotificationPayload> due_now;
+    std::vector<NotificationPayload> future_items;
+    const auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(delay_mutex_);
+        while (!delay_heap_.empty()) {
+            auto& top = const_cast<DelayedItem&>(delay_heap_.top());
+            if (top.due_time <= now) {
+                due_now.push_back(std::move(top.payload));
+            } else {
+                future_items.push_back(std::move(top.payload));
+            }
+            delay_heap_.pop();
+        }
+    }
+
+    // Push already-due items into the worker pool; dead-letter + confirm if unable to queue.
+    size_t rr = 0;
+    for (auto& payload : due_now) {
+        if (!PushToAnyQueueAndNotify(payload, rr++)) {
+            DeadLetterAndConfirm(
+                payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+        }
+    }
+
+    // Dead-letter any remaining future delayed items into the durable DLQ and confirm as terminal.
+    for (const auto& payload : future_items) {
+        DeadLetterAndConfirm(
+            payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+    }
+}
+
 void WorkerPool::Stop() {
     accepting_.store(false, std::memory_order_release);
 
-    const bool had_threads = !workers_.empty() || retry_scheduler_.joinable();
+    const bool had_threads = !workers_.empty() || delay_scheduler_.joinable();
+
+    // Critical shutdown order:
+    // 1. Stop & drain delay scheduler first (push due items, DLQ + confirm future items).
+    StopAndDrainDelayScheduler();
+
+    // 2. Set stop_ = true under cv_mutex_, notify_all(), and join workers.
     {
         std::lock_guard<std::mutex> lk(cv_mutex_);
         stop_ = true;
     }
     cv_.notify_all();
 
-    {
-        std::lock_guard<std::mutex> retry_lk(retry_mutex_);
-        retry_stop_ = true;
-    }
-    retry_cv_.notify_all();
-
     if (had_threads) {
         std::cout << "[WORKER POOL] Signaling all execution loops for defensive teardown...\n";
-    }
-    if (retry_scheduler_.joinable()) {
-        retry_scheduler_.join();
     }
     workers_.clear();
 }
@@ -119,9 +182,9 @@ bool WorkerPool::AllLocalQueuesEmpty() const {
     return true;
 }
 
-bool WorkerPool::RetryQueuesEmpty() {
-    std::lock_guard<std::mutex> lock(retry_mutex_);
-    return retry_queue_.empty();
+bool WorkerPool::DelayHeapEmpty() {
+    std::lock_guard<std::mutex> lock(delay_mutex_);
+    return delay_heap_.empty();
 }
 
 void WorkerPool::ConfirmTerminal(const NotificationPayload& payload) {
@@ -130,15 +193,21 @@ void WorkerPool::ConfirmTerminal(const NotificationPayload& payload) {
     }
 }
 
+void WorkerPool::DeadLetterAndConfirm(const NotificationPayload& payload,
+                                      ErrorCategory category,
+                                      const std::string& error_detail) {
+    dlq_manager_->RouteToDeadLetter(payload, category, error_detail);
+    ConfirmTerminal(payload);
+}
+
 void WorkerPool::DrainRemainingToDlq() {
     size_t drained_local = 0;
     for (auto& q : local_queues_) {
         while (auto payload = q->TryPop()) {
             total_queue_depth_.fetch_sub(1, std::memory_order_relaxed);
             ++drained_local;
-            dlq_manager_->RouteToDeadLetter(
+            DeadLetterAndConfirm(
                 *payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
-            ConfirmTerminal(*payload);
         }
     }
 
@@ -146,33 +215,17 @@ void WorkerPool::DrainRemainingToDlq() {
         std::lock_guard<std::mutex> lk(cv_mutex_);
         pending_ = (pending_ >= drained_local) ? (pending_ - drained_local) : 0;
     }
-
-    std::deque<NotificationPayload> remaining_retries;
-    {
-        std::lock_guard<std::mutex> lock(retry_mutex_);
-        while (!retry_queue_.empty()) {
-            remaining_retries.push_back(
-                std::move(const_cast<DelayedRetryItem&>(retry_queue_.top()).payload));
-            retry_queue_.pop();
-        }
-    }
-
-    for (const auto& payload : remaining_retries) {
-        dlq_manager_->RouteToDeadLetter(
-            payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
-        ConfirmTerminal(payload);
-    }
 }
 
 void WorkerPool::GracefulShutdown(std::chrono::seconds drain_timeout) {
     accepting_.store(false, std::memory_order_release);
 
-    if (!workers_.empty() || retry_scheduler_.joinable()) {
+    if (!workers_.empty() || delay_scheduler_.joinable()) {
         const auto deadline = std::chrono::steady_clock::now() + drain_timeout;
         while (std::chrono::steady_clock::now() < deadline) {
             if (AllLocalQueuesEmpty() &&
                 in_flight_count_.load(std::memory_order_acquire) == 0 &&
-                RetryQueuesEmpty()) {
+                DelayHeapEmpty()) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -277,62 +330,82 @@ size_t WorkerPool::ReplayDlq(size_t max_batch) {
     return replayed.size();
 }
 
-void WorkerPool::ScheduleRetry(NotificationPayload payload, std::chrono::milliseconds delay) {
-    auto ready_at = std::chrono::steady_clock::now() + delay;
+void WorkerPool::ScheduleDelayed(NotificationPayload payload, std::chrono::milliseconds delay) {
+    const auto due_time = std::chrono::steady_clock::now() + std::max(std::chrono::milliseconds(1), delay);
+    bool is_new_earliest = false;
+    bool stopping = false;
     {
-        std::lock_guard<std::mutex> lock(retry_mutex_);
-        retry_queue_.push(DelayedRetryItem{ready_at, std::move(payload)});
+        std::lock_guard<std::mutex> lock(delay_mutex_);
+        if (delay_stop_) {
+            stopping = true;
+        } else {
+            is_new_earliest = delay_heap_.empty() || (due_time < delay_heap_.top().due_time);
+            delay_heap_.push(DelayedItem{due_time, std::move(payload)});
+        }
     }
-    retry_cv_.notify_one();
+
+    if (stopping) {
+        DeadLetterAndConfirm(
+            payload, ErrorCategory::TRANSIENT_HTTP_5XX, "shutdown_drain");
+        return;
+    }
+
+    if (is_new_earliest) {
+        delay_cv_.notify_one();
+    }
 }
 
-void WorkerPool::RetrySchedulerLoop() {
+void WorkerPool::DelaySchedulerLoop() {
     size_t rr = 0;
     while (true) {
-        std::vector<NotificationPayload> ready_batch;
+        std::vector<NotificationPayload> due_batch;
         {
-            std::unique_lock<std::mutex> lock(retry_mutex_);
-            if (retry_queue_.empty()) {
-                retry_cv_.wait(lock, [this]() {
-                    return retry_stop_ || !retry_queue_.empty();
+            std::unique_lock<std::mutex> lk(delay_mutex_);
+            if (delay_heap_.empty()) {
+                delay_cv_.wait(lk, [this]() {
+                    return delay_stop_ || !delay_heap_.empty();
                 });
-                if (retry_stop_) {
+                if (delay_stop_) {
                     break;
                 }
                 continue;
             }
 
-            auto next_ready = retry_queue_.top().ready_at;
+            const auto next_due = delay_heap_.top().due_time;
             auto now = std::chrono::steady_clock::now();
-            if (now < next_ready) {
-                retry_cv_.wait_until(lock, next_ready, [this, next_ready]() {
-                    return retry_stop_ ||
-                           (!retry_queue_.empty() && retry_queue_.top().ready_at < next_ready);
+            if (now < next_due) {
+                delay_cv_.wait_until(lk, next_due, [this, next_due]() {
+                    return delay_stop_ ||
+                           (!delay_heap_.empty() && delay_heap_.top().due_time < next_due);
                 });
-                if (retry_stop_) {
+                if (delay_stop_) {
                     break;
                 }
                 now = std::chrono::steady_clock::now();
             }
 
-            while (!retry_queue_.empty() && retry_queue_.top().ready_at <= now) {
-                ready_batch.push_back(
-                    std::move(const_cast<DelayedRetryItem&>(retry_queue_.top()).payload));
-                retry_queue_.pop();
+            while (!delay_heap_.empty() && delay_heap_.top().due_time <= now) {
+                due_batch.push_back(
+                    std::move(const_cast<DelayedItem&>(delay_heap_.top()).payload));
+                delay_heap_.pop();
             }
 
-            if (!ready_batch.empty()) {
-                in_flight_count_.fetch_add(ready_batch.size(), std::memory_order_acq_rel);
+            if (!due_batch.empty()) {
+                in_flight_count_.fetch_add(due_batch.size(), std::memory_order_acq_rel);
             }
         }
 
-        if (!ready_batch.empty()) {
-            const size_t batch_size = ready_batch.size();
-            for (auto& payload : ready_batch) {
+        if (!due_batch.empty()) {
+            const size_t batch_size = due_batch.size();
+            for (auto& payload : due_batch) {
                 if (!PushToAnyQueueAndNotify(payload, rr++)) {
-                    dlq_manager_->RouteToDeadLetter(
-                        payload, ErrorCategory::TRANSIENT_HTTP_5XX, "retry_queue_full");
-                    ConfirmTerminal(payload);
+                    const auto age = std::chrono::steady_clock::now() - payload.enqueued_at;
+                    if (age >= config_.max_message_age) {
+                        DeadLetterAndConfirm(
+                            payload, ErrorCategory::TRANSIENT_HTTP_5XX, "max_message_age_exceeded");
+                    } else {
+                        ScheduleDelayed(std::move(payload), std::chrono::milliseconds(5));
+                    }
                 }
             }
             in_flight_count_.fetch_sub(batch_size, std::memory_order_release);
@@ -341,32 +414,49 @@ void WorkerPool::RetrySchedulerLoop() {
 }
 
 void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worker_id) {
-    // [3.8] Poison-pill check before attempting delivery
+    const auto now = std::chrono::steady_clock::now();
+
+    // Terminal check 1: attempt_count >= max_attempts
     if (payload.retry_count >= config_.max_retries) [[unlikely]] {
-        dlq_manager_->RouteToDeadLetter(
+        DeadLetterAndConfirm(
             payload,
             ErrorCategory::INVALID_PAYLOAD,
-            "Poison pill detected: retry_count >= MAX_RETRIES");
-        ConfirmTerminal(payload);
+            "Poison pill detected: attempt_count >= max_attempts");
+        return;
+    }
+
+    // Terminal check 2: message age >= max_message_age
+    if ((now - payload.enqueued_at) >= config_.max_message_age) [[unlikely]] {
+        DeadLetterAndConfirm(
+            payload,
+            ErrorCategory::TRANSIENT_HTTP_5XX,
+            "Message exceeded max_message_age");
         return;
     }
 
     constexpr double mock_current_sms_latency = 0.142;
-    std::string_view dynamic_route = RoutingAgent::Instance().DetermineOptimalRoute(payload, mock_current_sms_latency);
+    std::string_view dynamic_route =
+        RoutingAgent::Instance().DetermineOptimalRoute(payload, mock_current_sms_latency);
 
-    // [3.2] Per-provider/channel circuit breaker guard
-    auto breaker = cb_registry_->GetOrCreate(provider_->Name(), dynamic_route);
+    auto target_provider = ResolveProvider(payload);
+
+    // Per-provider/channel circuit breaker guard.
+    // Circuit-breaker-open deferrals do NOT increment attempt_count.
+    auto breaker = cb_registry_->GetOrCreate(target_provider->Name(), dynamic_route);
     if (!breaker->AllowRequest()) [[unlikely]] {
-        dlq_manager_->RouteToDeadLetter(
-            payload,
-            ErrorCategory::PROVIDER_DOWN,
-            "Circuit breaker OPEN for route " + std::string(dynamic_route));
-        ConfirmTerminal(payload);
+        auto defer_delay = breaker->TimeUntilHalfOpen();
+        if (defer_delay.count() <= 0) {
+            defer_delay = std::chrono::milliseconds(
+                std::max<long long>(1, static_cast<long long>(config_.retry_base_ms)));
+        } else {
+            defer_delay += std::chrono::milliseconds(1);
+        }
+        ScheduleDelayed(payload, defer_delay);
         return;
     }
 
-    // [3.4] Attempt delivery via NotificationProvider
-    bool delivered = provider_->Send(payload);
+    // Real downstream send attempt
+    bool delivered = target_provider->Send(payload);
     if (delivered) [[likely]] {
         breaker->RecordSuccess();
         ConfirmTerminal(payload);
@@ -391,21 +481,29 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
 
     breaker->RecordFailure();
 
+    // Only real downstream send attempts increment attempt_count (retry_count)
     NotificationPayload retry_payload = payload;
     retry_payload.retry_count += 1;
 
     if (retry_payload.retry_count >= config_.max_retries) {
-        dlq_manager_->RouteToDeadLetter(
+        DeadLetterAndConfirm(
             retry_payload,
             ErrorCategory::TRANSIENT_HTTP_5XX,
             "Delivery failed and retries exhausted");
-        ConfirmTerminal(retry_payload);
+        return;
+    }
+
+    if ((std::chrono::steady_clock::now() - retry_payload.enqueued_at) >= config_.max_message_age) {
+        DeadLetterAndConfirm(
+            retry_payload,
+            ErrorCategory::TRANSIENT_HTTP_5XX,
+            "Message exceeded max_message_age");
         return;
     }
 
     auto delay = RetryJitter::CalculateWait(
         retry_payload.retry_count, config_.retry_base_ms, config_.retry_max_ms);
-    ScheduleRetry(std::move(retry_payload), delay);
+    ScheduleDelayed(std::move(retry_payload), delay);
 }
 
 void WorkerPool::WorkerLoop(size_t worker_id) {
