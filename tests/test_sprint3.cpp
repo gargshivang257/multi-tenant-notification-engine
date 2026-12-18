@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -481,4 +482,138 @@ TEST_F(Sprint3Test, GracefulShutdownDeadLettersFutureDelayedItemsAndConfirmsDedu
     }
 
     idempotency.DeleteKeyForTesting(payload.dedup_key);
+}
+
+namespace {
+
+class ThrowingProvider : public NotificationProvider {
+public:
+    std::string Name() const override { return "throwing_provider"; }
+
+    bool Send(const NotificationPayload&) override {
+        calls_.fetch_add(1, std::memory_order_relaxed);
+        if (always_throw_.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard<std::mutex> lock(cv_mutex_);
+                cv_.notify_all();
+            }
+            throw std::runtime_error("simulated provider failure");
+        }
+
+        int rem = throw_remaining_.load(std::memory_order_acquire);
+        while (rem > 0 && !throw_remaining_.compare_exchange_weak(
+                              rem, rem - 1, std::memory_order_acq_rel)) {
+        }
+        if (rem > 0) {
+            {
+                std::lock_guard<std::mutex> lock(cv_mutex_);
+                cv_.notify_all();
+            }
+            throw 42;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(cv_mutex_);
+            ++delivered_count_;
+            cv_.notify_all();
+        }
+        return true;
+    }
+
+    void SetAlwaysThrow(bool always_throw) {
+        always_throw_.store(always_throw, std::memory_order_release);
+    }
+
+    void SetThrowRemaining(int count) {
+        throw_remaining_.store(count, std::memory_order_release);
+    }
+
+    int CallCount() const {
+        return calls_.load(std::memory_order_relaxed);
+    }
+
+    size_t DeliveredCount() const {
+        std::lock_guard<std::mutex> lock(cv_mutex_);
+        return delivered_count_;
+    }
+
+    bool WaitForCalls(int target, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(cv_mutex_);
+        return cv_.wait_for(lock, timeout, [&]() {
+            return calls_.load(std::memory_order_relaxed) >= target;
+        });
+    }
+
+    bool WaitForDeliveries(size_t target, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(cv_mutex_);
+        return cv_.wait_for(lock, timeout, [&]() {
+            return delivered_count_ >= target;
+        });
+    }
+
+private:
+    std::atomic<bool> always_throw_{false};
+    std::atomic<int> throw_remaining_{0};
+    std::atomic<int> calls_{0};
+    mutable std::mutex cv_mutex_;
+    std::condition_variable cv_;
+    size_t delivered_count_{0};
+};
+
+} // namespace
+
+TEST_F(Sprint3Test, ThrowingProviderRecordsFailureAndDoesNotCrashOrWedgeHalfOpen) {
+    ScopedLogSuppressor log_guard;
+
+    auto provider = std::make_shared<ThrowingProvider>();
+    provider->SetAlwaysThrow(true);
+
+    WorkerPoolConfig cfg;
+    cfg.max_retries = 2;
+    cfg.retry_base_ms = 5.0;
+    cfg.retry_max_ms = 10.0;
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.circuit_breaker.failure_threshold = 2;
+    cfg.circuit_breaker.open_duration = std::chrono::milliseconds(50);
+    cfg.circuit_breaker.half_open_max_probes = 1;
+
+    // Single worker verifies the surviving thread continues processing after exceptions.
+    WorkerPool pool(1, provider, cfg);
+    pool.Start();
+
+    auto cb = pool.GetCircuitBreakerRegistry().GetOrCreate(provider->Name(), "SMS");
+
+    // 1. std::exception throws must not crash the worker, must record failures on the breaker
+    //    (tripping CLOSED -> OPEN), and must route to DLQ after max_retries.
+    ASSERT_TRUE(pool.InjectDirectTestPayload(MakePayload("throw-dlq-1", "tenant-throw"), true));
+
+    const auto dlq_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < dlq_deadline &&
+           pool.GetDlqManager().GetTotalRoutedCount() < 1) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    ASSERT_EQ(pool.GetDlqManager().GetTotalRoutedCount(), 1u);
+    EXPECT_EQ(provider->CallCount(), 2);
+    EXPECT_EQ(cb->GetState(), CircuitState::OPEN);
+    EXPECT_EQ(MetricsEngine::Instance().GetDlqCount("tenant-throw", "TRANSIENT_HTTP_5XX"), 1u);
+
+    // 2. After OPEN duration expires, a HALF_OPEN probe throwing a non-std::exception must
+    //    reopen the breaker rather than leaving half_open_probes_in_flight wedged at 1/1.
+    //    Once the provider recovers, the retried payload must probe HALF_OPEN -> CLOSED and deliver.
+    std::this_thread::sleep_for(cfg.circuit_breaker.open_duration + std::chrono::milliseconds(40));
+    provider->SetThrowRemaining(1);
+    provider->SetAlwaysThrow(false);
+
+    ASSERT_TRUE(pool.InjectDirectTestPayload(MakePayload("throw-recover-2", "tenant-throw"), true));
+    ASSERT_TRUE(provider->WaitForCalls(3, std::chrono::seconds(3)));
+    ASSERT_TRUE(provider->WaitForDeliveries(1, std::chrono::seconds(5)));
+
+    pool.GracefulShutdown(std::chrono::seconds(3));
+
+    EXPECT_EQ(provider->CallCount(), 4);
+    EXPECT_EQ(provider->DeliveredCount(), 1u);
+    EXPECT_EQ(pool.GetDlqManager().GetTotalRoutedCount(), 1u);
+    EXPECT_EQ(cb->GetState(), CircuitState::CLOSED);
+    EXPECT_EQ(pool.GetTotalQueueDepth(), 0u);
 }

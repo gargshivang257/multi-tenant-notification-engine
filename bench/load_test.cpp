@@ -985,7 +985,7 @@ ScenarioResult RunSoakScenario(const LoadTestOptions& opts) {
                     case SubmitStatus::RATE_LIMITED:
                         rate_limited.fetch_add(1, std::memory_order_relaxed);
                         break;
-                    case SubmitStatus::DUPLICATE:
+                    case SubmitStatus::DUPLICATE_VALUE:
                         deduplicated.fetch_add(1, std::memory_order_relaxed);
                         break;
                     case SubmitStatus::BACKPRESSURE_DROPPED:
@@ -1193,7 +1193,7 @@ ScenarioResult RunFairnessScenario(const LoadTestOptions& opts) {
                     SubmitStatus st = gateway.Submit(std::move(p), true);
                     if (st == SubmitStatus::ACCEPTED) {
                         b_acc.fetch_add(1, std::memory_order_relaxed);
-                    } else if (st == SubmitStatus::DUPLICATE) {
+                    } else if (st == SubmitStatus::DUPLICATE_VALUE) {
                         b_dup.fetch_add(1, std::memory_order_relaxed);
                     } else if (st == SubmitStatus::BACKPRESSURE_DROPPED) {
                         b_bp.fetch_add(1, std::memory_order_relaxed);
@@ -1228,7 +1228,7 @@ ScenarioResult RunFairnessScenario(const LoadTestOptions& opts) {
                                 a_acc.fetch_add(1, std::memory_order_relaxed);
                             } else if (st == SubmitStatus::RATE_LIMITED) {
                                 a_rl.fetch_add(1, std::memory_order_relaxed);
-                            } else if (st == SubmitStatus::DUPLICATE) {
+                            } else if (st == SubmitStatus::DUPLICATE_VALUE) {
                                 a_dup.fetch_add(1, std::memory_order_relaxed);
                             } else if (st == SubmitStatus::BACKPRESSURE_DROPPED) {
                                 a_bp.fetch_add(1, std::memory_order_relaxed);

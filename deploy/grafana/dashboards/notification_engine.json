@@ -610,7 +610,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "queue_depth_current",
+          "expr": "queue_depth",
           "legendFormat": "Active Queue Depth",
           "refId": "A"
         },
@@ -619,7 +619,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "notification_delivery_latency_seconds",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(notification_delivery_latency_seconds_bucket[1m])))",
           "legendFormat": "Avg Delivery Latency (s)",
           "refId": "B"
         },
