@@ -30,6 +30,13 @@ enum class ReserveResult {
     UNAVAILABLE
 };
 
+enum class ConfirmResult {
+    CONFIRMED,
+    ALREADY_DONE,
+    OWNERSHIP_LOST,
+    UNAVAILABLE
+};
+
 struct RedisReconnectConfig {
     std::chrono::milliseconds connect_timeout{200};
     std::chrono::milliseconds base_backoff{50};
@@ -155,8 +162,12 @@ public:
                           std::string& out_token);
     void Release(const std::string& dedup_key);
     bool ReleaseIfReserved(const std::string& dedup_key);
+    bool ReleaseIfOwner(const std::string& dedup_key, const std::string& expected_token);
     bool Confirm(const std::string& dedup_key,
                  std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
+    ConfirmResult ConfirmIfOwner(const std::string& dedup_key,
+                                 const std::string& expected_token,
+                                 std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
     DedupState GetDedupState(const std::string& dedup_key);
 
     // Compatibility helper delegating to Reserve(<tenant>:<key>, tenant_id).
@@ -201,7 +212,12 @@ private:
                             std::chrono::seconds entry_ttl,
                             const std::string& value);
     void ConfirmLocalLru(const std::string& composite_key, std::chrono::seconds confirm_ttl);
+    void ConfirmLocalLruIfOwner(const std::string& composite_key,
+                                const std::string& expected_value,
+                                std::chrono::seconds confirm_ttl);
     void EraseLocalLru(const std::string& composite_key);
+    bool EraseLocalLruIfValueMatches(const std::string& composite_key,
+                                     const std::string& expected_value);
     ReserveResult HandleRedisUnavailable(const std::string& dedup_key,
                                          const std::string& tenant_id,
                                          const std::string& token,

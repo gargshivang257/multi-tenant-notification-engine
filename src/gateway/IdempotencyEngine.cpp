@@ -447,6 +447,7 @@ void IdempotencyEngine::ConfirmLocalLru(const std::string& composite_key,
     auto it = lru_map_.find(composite_key);
     if (it != lru_map_.end()) {
         it->second->state = LruState::DONE;
+        it->second->value = "done";
         it->second->expires_at = now + confirm_ttl;
         lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
         return;
@@ -458,7 +459,44 @@ void IdempotencyEngine::ConfirmLocalLru(const std::string& composite_key,
         lru_list_.pop_back();
     }
 
-    lru_list_.push_front(LruEntry{composite_key, LruState::DONE, now + confirm_ttl});
+    lru_list_.push_front(LruEntry{composite_key, LruState::DONE, now + confirm_ttl, "done"});
+    lru_map_[composite_key] = lru_list_.begin();
+}
+
+void IdempotencyEngine::ConfirmLocalLruIfOwner(const std::string& composite_key,
+                                               const std::string& expected_value,
+                                               std::chrono::seconds confirm_ttl) {
+    if (lru_capacity_ == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(lru_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    auto it = lru_map_.find(composite_key);
+    if (it != lru_map_.end()) {
+        if (now < it->second->expires_at) {
+            if (it->second->state == LruState::RESERVED_VALUE &&
+                !expected_value.empty() &&
+                it->second->value == expected_value) {
+                it->second->state = LruState::DONE;
+                it->second->value = "done";
+                it->second->expires_at = now + confirm_ttl;
+                lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+            }
+            return;
+        }
+        // Expired entry: treat as missing (v == false) and insert DONE below
+        lru_list_.erase(it->second);
+        lru_map_.erase(it);
+    }
+
+    if (lru_list_.size() >= lru_capacity_) {
+        const std::string& oldest_key = lru_list_.back().key;
+        lru_map_.erase(oldest_key);
+        lru_list_.pop_back();
+    }
+
+    lru_list_.push_front(LruEntry{composite_key, LruState::DONE, now + confirm_ttl, "done"});
     lru_map_[composite_key] = lru_list_.begin();
 }
 
@@ -469,6 +507,34 @@ void IdempotencyEngine::EraseLocalLru(const std::string& composite_key) {
         lru_list_.erase(it->second);
         lru_map_.erase(it);
     }
+}
+
+bool IdempotencyEngine::EraseLocalLruIfValueMatches(const std::string& composite_key,
+                                                    const std::string& expected_value) {
+    if (lru_capacity_ == 0) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(lru_mutex_);
+    auto it = lru_map_.find(composite_key);
+    if (it == lru_map_.end()) {
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= it->second->expires_at) {
+        lru_list_.erase(it->second);
+        lru_map_.erase(it);
+        return false;
+    }
+
+    if (it->second->state == LruState::RESERVED_VALUE &&
+        it->second->value == expected_value) {
+        lru_list_.erase(it->second);
+        lru_map_.erase(it);
+        return true;
+    }
+    return false;
 }
 
 ReserveResult IdempotencyEngine::HandleRedisUnavailable(const std::string& dedup_key,
@@ -637,6 +703,81 @@ bool IdempotencyEngine::Confirm(const std::string& dedup_key,
     return ok;
 }
 
+ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
+                                                const std::string& expected_token,
+                                                std::chrono::seconds confirm_ttl) {
+    const std::string expected_value =
+        expected_token.empty() ? std::string{} : ("reserved:" + expected_token);
+
+    if (!redis_pool_.IsHealthy()) {
+        if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
+            ConfirmLocalLruIfOwner(dedup_key, expected_value, confirm_ttl);
+        }
+        return ConfirmResult::UNAVAILABLE;
+    }
+
+    ScopedRedisSlot scoped_conn(redis_pool_);
+    redisContext* ctx = scoped_conn.Context();
+    if (ctx == nullptr) {
+        if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
+            ConfirmLocalLruIfOwner(dedup_key, expected_value, confirm_ttl);
+        }
+        return ConfirmResult::UNAVAILABLE;
+    }
+
+    static constexpr char kConfirmIfOwnerLua[] =
+        "local v = redis.call('GET', KEYS[1])\n"
+        "if v == false or v == ARGV[1] then\n"
+        "  redis.call('SET', KEYS[1], 'done', 'EX', ARGV[2]); return 1\n"
+        "elseif v == 'done' then return 2\n"
+        "else return 0 end";
+
+    const std::string confirm_seconds =
+        std::to_string(std::max<long long>(1, confirm_ttl.count()));
+    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
+    std::array<const char*, 6> argv = {
+        "EVAL",
+        kConfirmIfOwnerLua,
+        "1",
+        dedup_key.c_str(),
+        expected_value.c_str(),
+        confirm_seconds.c_str()
+    };
+    const std::array<size_t, 6> argvlen = {
+        4,
+        sizeof(kConfirmIfOwnerLua) - 1,
+        1,
+        dedup_key.size(),
+        expected_value.size(),
+        confirm_seconds.size()
+    };
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
+    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) {
+        if (reply != nullptr) {
+            freeReplyObject(reply);
+        }
+        scoped_conn.InvalidateAndRelease();
+        if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
+            ConfirmLocalLruIfOwner(dedup_key, expected_value, confirm_ttl);
+        }
+        return ConfirmResult::UNAVAILABLE;
+    }
+
+    ConfirmResult result = ConfirmResult::UNAVAILABLE;
+    if (reply->type == REDIS_REPLY_INTEGER) {
+        if (reply->integer == 1) {
+            result = ConfirmResult::CONFIRMED;
+        } else if (reply->integer == 2) {
+            result = ConfirmResult::ALREADY_DONE;
+        } else if (reply->integer == 0) {
+            result = ConfirmResult::OWNERSHIP_LOST;
+        }
+    }
+    freeReplyObject(reply);
+    return result;
+}
+
 IdempotencyEngine::DedupState IdempotencyEngine::GetDedupState(const std::string& dedup_key) {
     if (!redis_pool_.IsHealthy()) {
         return DedupState::UNAVAILABLE;
@@ -694,6 +835,55 @@ bool IdempotencyEngine::ReleaseIfReserved(const std::string& dedup_key) {
     };
     const std::array<size_t, 4> argvlen = {
         4, sizeof(kReleaseLua) - 1, 1, dedup_key.size()
+    };
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
+    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) {
+        if (reply != nullptr) {
+            freeReplyObject(reply);
+        }
+        scoped_conn.InvalidateAndRelease();
+        return false;
+    }
+
+    const bool deleted = (reply->type == REDIS_REPLY_INTEGER && reply->integer == 1);
+    freeReplyObject(reply);
+    return deleted;
+}
+
+bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
+                                       const std::string& expected_token) {
+    const std::string expected_value = "reserved:" + expected_token;
+    if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
+        EraseLocalLruIfValueMatches(dedup_key, expected_value);
+    }
+    if (!redis_pool_.IsHealthy()) {
+        return false;
+    }
+
+    ScopedRedisSlot scoped_conn(redis_pool_);
+    redisContext* ctx = scoped_conn.Context();
+    if (ctx == nullptr) {
+        return false;
+    }
+
+    static constexpr char kReleaseIfOwnerLua[] =
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
+
+    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
+    std::array<const char*, 5> argv = {
+        "EVAL",
+        kReleaseIfOwnerLua,
+        "1",
+        dedup_key.c_str(),
+        expected_value.c_str()
+    };
+    const std::array<size_t, 5> argvlen = {
+        4,
+        sizeof(kReleaseIfOwnerLua) - 1,
+        1,
+        dedup_key.size(),
+        expected_value.size()
     };
     redisReply* reply = static_cast<redisReply*>(
         redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
