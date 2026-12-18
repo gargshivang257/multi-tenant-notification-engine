@@ -758,9 +758,9 @@ TEST_F(RedisConsumerGroupTest, RealRedis_MultiInstanceConsumerGroupFailover) {
         ::close(metrics_pipe2[1]);
 
         GatewayConfig gw_cfg;
-        gw_cfg.reserve_ttl = std::chrono::seconds(30);
-        gw_cfg.max_message_age = std::chrono::seconds(10);
-        gw_cfg.max_attempt_timeout = std::chrono::seconds(10);
+        gw_cfg.reserve_ttl = std::chrono::seconds(2);
+        gw_cfg.max_message_age = std::chrono::seconds(0);
+        gw_cfg.max_attempt_timeout = std::chrono::seconds(1);
         gw_cfg.confirm_ttl = std::chrono::seconds(86400);
 
         IdempotencyEngine idempotency(
@@ -838,9 +838,9 @@ TEST_F(RedisConsumerGroupTest, RealRedis_MultiInstanceConsumerGroupFailover) {
         FailoverChildStats out_stats{};
         {
             GatewayConfig gw_cfg;
-            gw_cfg.reserve_ttl = std::chrono::seconds(30);
-            gw_cfg.max_message_age = std::chrono::seconds(10);
-            gw_cfg.max_attempt_timeout = std::chrono::seconds(10);
+            gw_cfg.reserve_ttl = std::chrono::seconds(2);
+            gw_cfg.max_message_age = std::chrono::seconds(0);
+            gw_cfg.max_attempt_timeout = std::chrono::seconds(1);
             gw_cfg.confirm_ttl = std::chrono::seconds(86400);
 
             IdempotencyEngine idempotency(
