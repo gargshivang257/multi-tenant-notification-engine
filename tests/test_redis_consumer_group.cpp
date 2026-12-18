@@ -1022,3 +1022,175 @@ TEST_F(RedisConsumerGroupTest, RealRedis_MultiInstanceConsumerGroupFailover) {
 }
 
 #endif
+
+TEST_F(RedisConsumerGroupTest, RealRedis_SlowButAliveDoesNotDuplicate) {
+    using namespace std::chrono_literals;
+
+    const std::string tag = UniqueCgTag();
+    const std::string stream_key = "stream:cg:slow:" + tag;
+    const std::string group_name = "grp-slow-" + tag;
+    const std::string tenant = "tenant-cg-slow-" + tag;
+    const std::string dlq_stream = "dlq:cg:slow:" + tag;
+
+    RedisConnectionPool admin_pool("127.0.0.1", 6379);
+    DeleteRedisKey(admin_pool, stream_key);
+    DeleteRedisKey(admin_pool, dlq_stream);
+
+    // Lease config: 2s reserve TTL (on main, before LeaseConfig exists, this is just reserve_ttl).
+    // Note: max_message_age + max_attempt_timeout must be < reserve_ttl on main until Step 8
+    // moves validation to lease_max_hold.
+    GatewayConfig gw_cfg;
+    gw_cfg.reserve_ttl = std::chrono::seconds(2);
+    gw_cfg.max_message_age = std::chrono::seconds(0);
+    gw_cfg.max_attempt_timeout = std::chrono::seconds(1);
+    gw_cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    // Consumer A blocks inside Send for 3x reserve_ttl (6s).
+    const auto block_duration = std::chrono::seconds(6);
+
+    IdempotencyEngine idempotency_a(
+        gw_cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    IdempotencyEngine idempotency_b(
+        gw_cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(idempotency_a.HasRedisConnection());
+    ASSERT_TRUE(idempotency_b.HasRedisConnection());
+
+    NotificationPayload payload;
+    payload.message_id = "slow-msg-1";
+    payload.tenant_id = tenant;
+    payload.body = "Slow-but-alive notification payload";
+    payload.idempotency_key = "slow-idem-" + tag;
+
+    const std::string dedup_key = idempotency_a.BuildDedupKey(payload);
+    idempotency_a.DeleteKeyForTesting(dedup_key);
+    ASSERT_TRUE(RedisStreamConsumer::PublishPayload(admin_pool, stream_key, payload, true).has_value());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool a_entered_send = false;
+    bool release_a = false;
+
+    std::atomic<int> a_deliveries{0};
+    std::atomic<int> b_deliveries{0};
+    std::atomic<bool> a_in_send{false};
+    std::atomic<bool> b_sent_while_a_blocked{false};
+
+    class BlockingProvider : public NotificationProvider {
+    public:
+        BlockingProvider(std::function<bool(const NotificationPayload&)> fn)
+            : fn_(std::move(fn)) {}
+        bool Send(const NotificationPayload& msg) override { return fn_(msg); }
+    private:
+        std::function<bool(const NotificationPayload&)> fn_;
+    };
+
+    auto provider_a = std::make_shared<BlockingProvider>([&](const NotificationPayload&) {
+        a_deliveries.fetch_add(1);
+        a_in_send.store(true);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            a_entered_send = true;
+        }
+        cv.notify_all();
+
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait_for(lock, block_duration, [&] { return release_a; });
+
+        a_in_send.store(false);
+        return true;
+    });
+
+    auto provider_b = std::make_shared<BlockingProvider>([&](const NotificationPayload&) {
+        b_deliveries.fetch_add(1);
+        if (a_in_send.load()) {
+            b_sent_while_a_blocked.store(true);
+        }
+        return true;
+    });
+
+    ShardedRateLimiter limiter_a(1000.0, 1.0);
+    limiter_a.SetTenantQuota(tenant, 1000.0, 1000.0);
+    WorkerPoolConfig wp_cfg_a;
+    wp_cfg_a.idempotency_engine = &idempotency_a;
+    wp_cfg_a.confirm_ttl = gw_cfg.confirm_ttl;
+    wp_cfg_a.dlq_redis_host = "127.0.0.1";
+    wp_cfg_a.dlq_redis_port = 6379;
+    wp_cfg_a.dlq_stream_key = dlq_stream;
+    WorkerPool pool_a(1, provider_a, wp_cfg_a);
+    pool_a.Start();
+    NotificationGateway gateway_a(gw_cfg, idempotency_a, limiter_a, pool_a);
+
+    RedisStreamConsumerConfig cfg_a;
+    cfg_a.stream_key = stream_key;
+    cfg_a.group_name = group_name;
+    cfg_a.consumer_name = "consumer-a";
+    cfg_a.start_id = "0";
+    cfg_a.read_count = 1;
+    cfg_a.block_ms = std::chrono::milliseconds(25);
+    cfg_a.min_idle_ms = std::chrono::milliseconds(5000);
+    cfg_a.reclaim_interval = std::chrono::milliseconds(5000);
+    RedisStreamConsumer consumer_a(cfg_a, gateway_a, idempotency_a, pool_a);
+    ASSERT_TRUE(consumer_a.EnsureConsumerGroup());
+    consumer_a.Start();
+
+    // Wait until Consumer A enters Send.
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, 5s, [&] { return a_entered_send; }))
+            << "Consumer A never entered provider Send";
+    }
+
+    // Start Consumer B with a short min_idle_ms (400ms) in the same group.
+    ShardedRateLimiter limiter_b(1000.0, 1.0);
+    limiter_b.SetTenantQuota(tenant, 1000.0, 1000.0);
+    WorkerPoolConfig wp_cfg_b;
+    wp_cfg_b.idempotency_engine = &idempotency_b;
+    wp_cfg_b.confirm_ttl = gw_cfg.confirm_ttl;
+    wp_cfg_b.dlq_redis_host = "127.0.0.1";
+    wp_cfg_b.dlq_redis_port = 6379;
+    wp_cfg_b.dlq_stream_key = dlq_stream;
+    WorkerPool pool_b(1, provider_b, wp_cfg_b);
+    pool_b.Start();
+    NotificationGateway gateway_b(gw_cfg, idempotency_b, limiter_b, pool_b);
+
+    RedisStreamConsumerConfig cfg_b;
+    cfg_b.stream_key = stream_key;
+    cfg_b.group_name = group_name;
+    cfg_b.consumer_name = "consumer-b";
+    cfg_b.start_id = "0";
+    cfg_b.read_count = 1;
+    cfg_b.block_ms = std::chrono::milliseconds(25);
+    cfg_b.min_idle_ms = std::chrono::milliseconds(400);
+    cfg_b.reclaim_interval = std::chrono::milliseconds(100);
+    RedisStreamConsumer consumer_b(cfg_b, gateway_b, idempotency_b, pool_b);
+    consumer_b.Start();
+
+    // Let A block for the full duration while B repeatedly attempts XAUTOCLAIM.
+    std::this_thread::sleep_for(block_duration + 500ms);
+
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        release_a = true;
+    }
+    cv.notify_all();
+
+    // Give B a moment to reclaim/ack any deferred entry once A confirms "done".
+    std::this_thread::sleep_for(1000ms);
+
+    consumer_a.Stop();
+    consumer_b.Stop();
+    pool_a.Stop();
+    pool_b.Stop();
+
+    // Cleanup Redis keys.
+    idempotency_a.DeleteKeyForTesting(dedup_key);
+    DeleteRedisKey(admin_pool, stream_key);
+    DeleteRedisKey(admin_pool, dlq_stream);
+
+    // On main (before Step 6): b_sent_while_a_blocked == true, total deliveries == 2 (RED).
+    // After Step 6 (lease-based reclaim): b_sent_while_a_blocked == false, total deliveries == 1 (GREEN).
+    EXPECT_FALSE(b_sent_while_a_blocked.load())
+        << "Consumer B sent while Consumer A was still blocked in Send";
+    EXPECT_EQ(a_deliveries.load() + b_deliveries.load(), 1)
+        << "a=" << a_deliveries.load() << " b=" << b_deliveries.load();
+}
