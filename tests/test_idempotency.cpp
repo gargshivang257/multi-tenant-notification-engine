@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -872,6 +873,315 @@ TEST_F(IdempotencyTest, RealRedis_GatewayBackpressureUsesReleaseIfOwnerAndPreser
     engine_a.DeleteKeyForTesting(f1_key);
     engine_a.DeleteKeyForTesting(f2_key);
     engine_b.DeleteKeyForTesting(target_key);
+}
+
+TEST_F(IdempotencyTest, RealRedis_GatewaySubmitDeliveryConfirmExecutesExactlyTwoRedisCommands) {
+    ScopedLogSuppressor suppress;
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(30);
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.max_attempt_timeout = std::chrono::seconds(10);
+    cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    IdempotencyEngine engine(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-cmdcount-" + tag;
+    NotificationPayload p1{
+        "msg-cmd-1", tenant, "+15550101", "SMS", "Command count single", 0,
+        std::chrono::steady_clock::now(), "cmd-1-" + tag, "tpl"
+    };
+    const std::string k1 = engine.BuildDedupKey(p1);
+    engine.DeleteKeyForTesting(k1);
+
+    ShardedRateLimiter limiter(1000.0, 1.0);
+    auto provider = std::make_shared<RecordingProvider>();
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.idempotency_engine = &engine;
+    wp_cfg.confirm_ttl = cfg.confirm_ttl;
+    WorkerPool pool(2, provider, wp_cfg);
+    pool.Start();
+
+    NotificationGateway gateway(cfg, engine, limiter, pool);
+
+    const uint64_t cmds_before = engine.RedisCommandCount();
+    ASSERT_EQ(gateway.Submit(p1, true), SubmitStatus::ACCEPTED);
+    EXPECT_EQ(engine.RedisCommandCount(), cmds_before + 1u);
+
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    EXPECT_EQ(provider->DeliveredCount(), 1u);
+    EXPECT_EQ(engine.GetValueForTesting(k1), std::optional<std::string>("done"));
+    // Exactly 2 Redis commands per delivered message: Reserve + ConfirmIfOwner
+    EXPECT_EQ(engine.RedisCommandCount(), cmds_before + 2u);
+    EXPECT_EQ(MetricsEngine::Instance().GetIdempotencyOwnershipLostCount(), 0u);
+
+    engine.DeleteKeyForTesting(k1);
+}
+
+TEST_F(IdempotencyTest, RealRedis_FencingTokenConcurrencyStress) {
+    ScopedLogSuppressor suppress;
+    constexpr int kThreads = 8;
+    constexpr int kItersPerThread = 2000;
+    constexpr size_t kNumKeys = 4;
+
+    RedisReconnectConfig rcfg;
+    rcfg.ping_interval = std::chrono::milliseconds(1000);
+
+    const std::string tag = UniqueTestTag();
+
+    // =========================================================================
+    // Phase A (Long TTL): 8 threads x 2,000 iterations over 4 keys
+    // Each key gets at most one ConfirmResult::CONFIRMED and OWNERSHIP_LOST == 0
+    // =========================================================================
+    {
+        IdempotencyEngine engine_long(
+            std::chrono::seconds(60), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+            IdempotencyEngine::DEFAULT_LRU_CAPACITY, rcfg);
+        ASSERT_TRUE(engine_long.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+        const std::string tenant_a = "tenant-stress-a-" + tag;
+        std::array<std::string, kNumKeys> keys_a;
+        for (size_t k = 0; k < kNumKeys; ++k) {
+            keys_a[k] = tenant_a + ":k" + std::to_string(k);
+            engine_long.DeleteKeyForTesting(keys_a[k]);
+        }
+
+        struct alignas(64) PhaseAThreadStats {
+            uint64_t reserved{0};
+            uint64_t duplicate{0};
+            uint64_t unavailable{0};
+            uint64_t confirmed{0};
+            uint64_t already_done{0};
+            uint64_t ownership_lost{0};
+            uint64_t confirm_unavailable{0};
+            uint64_t invalid_tokens{0};
+        };
+
+        std::array<PhaseAThreadStats, kThreads> stats_a{};
+        std::array<std::atomic<uint64_t>, kNumKeys> key_confirmed_counts{};
+        std::atomic<int> ready_count{0};
+        std::atomic<bool> go{false};
+
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                std::mt19937_64 rng(0x9e3779b97f4a7c15ULL + static_cast<uint64_t>(t));
+                auto& st = stats_a[static_cast<size_t>(t)];
+                ready_count.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+
+                for (int iter = 0; iter < kItersPerThread; ++iter) {
+                    const size_t k = (iter < static_cast<int>(kNumKeys))
+                                         ? ((static_cast<size_t>(t) + static_cast<size_t>(iter)) % kNumKeys)
+                                         : static_cast<size_t>(rng() % kNumKeys);
+                    std::string token;
+                    const ReserveResult rr = engine_long.Reserve(keys_a[k], tenant_a, token);
+                    if (rr == ReserveResult::DUPLICATE_VALUE) {
+                        ++st.duplicate;
+                        continue;
+                    }
+                    if (rr == ReserveResult::UNAVAILABLE) {
+                        ++st.unavailable;
+                        continue;
+                    }
+
+                    ++st.reserved;
+                    if (!IsValidFencingToken(token)) {
+                        ++st.invalid_tokens;
+                    }
+
+                    const ConfirmResult cr = engine_long.ConfirmIfOwner(keys_a[k], token);
+                    switch (cr) {
+                        case ConfirmResult::CONFIRMED:
+                            ++st.confirmed;
+                            key_confirmed_counts[k].fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        case ConfirmResult::ALREADY_DONE:
+                            ++st.already_done;
+                            break;
+                        case ConfirmResult::OWNERSHIP_LOST:
+                            ++st.ownership_lost;
+                            break;
+                        case ConfirmResult::UNAVAILABLE:
+                            ++st.confirm_unavailable;
+                            break;
+                    }
+                }
+            });
+        }
+
+        while (ready_count.load(std::memory_order_acquire) < kThreads) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& th : threads) {
+            th.join();
+        }
+
+        uint64_t total_confirmed_a = 0;
+        for (size_t k = 0; k < kNumKeys; ++k) {
+            EXPECT_LE(key_confirmed_counts[k].load(), 1u);
+            EXPECT_EQ(engine_long.GetValueForTesting(keys_a[k]), std::optional<std::string>("done"));
+            engine_long.DeleteKeyForTesting(keys_a[k]);
+        }
+        for (int t = 0; t < kThreads; ++t) {
+            const auto& st = stats_a[static_cast<size_t>(t)];
+            EXPECT_EQ(st.unavailable, 0u);
+            EXPECT_EQ(st.confirm_unavailable, 0u);
+            EXPECT_EQ(st.ownership_lost, 0u);
+            EXPECT_EQ(st.already_done, 0u);
+            EXPECT_EQ(st.invalid_tokens, 0u);
+            EXPECT_EQ(st.reserved, st.confirmed);
+            EXPECT_EQ(st.reserved + st.duplicate, static_cast<uint64_t>(kItersPerThread));
+            total_confirmed_a += st.confirmed;
+        }
+        EXPECT_EQ(total_confirmed_a, static_cast<uint64_t>(kNumKeys));
+    }
+
+    // =========================================================================
+    // Phase B (Short TTL with forced expiry): 8 threads x 2,000 iterations over 4 keys
+    // Assert per-thread accounting:
+    //   reserved == confirmed + already_done + ownership_lost + released_ok + released_noop
+    // =========================================================================
+    {
+        IdempotencyEngine engine_short(
+            std::chrono::seconds(1), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+            IdempotencyEngine::DEFAULT_LRU_CAPACITY, rcfg);
+        ASSERT_TRUE(engine_short.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+        RedisConnectionPool expiry_pool("127.0.0.1", 6379, rcfg);
+        ASSERT_TRUE(expiry_pool.HasAnyConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+        const std::string tenant_b = "tenant-stress-b-" + tag;
+        std::array<std::string, kNumKeys> keys_b;
+        for (size_t k = 0; k < kNumKeys; ++k) {
+            keys_b[k] = tenant_b + ":k" + std::to_string(k);
+            engine_short.DeleteKeyForTesting(keys_b[k]);
+        }
+
+        struct alignas(64) PhaseBThreadStats {
+            uint64_t reserved{0};
+            uint64_t duplicate{0};
+            uint64_t unavailable{0};
+            uint64_t confirmed{0};
+            uint64_t already_done{0};
+            uint64_t ownership_lost{0};
+            uint64_t released_ok{0};
+            uint64_t released_noop{0};
+            uint64_t confirm_unavailable{0};
+            uint64_t invalid_tokens{0};
+        };
+
+        std::array<PhaseBThreadStats, kThreads> stats_b{};
+        std::atomic<int> ready_count{0};
+        std::atomic<bool> go{false};
+
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                std::mt19937_64 rng(0x517cc1b727220a95ULL + static_cast<uint64_t>(t));
+                auto& st = stats_b[static_cast<size_t>(t)];
+                ready_count.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+
+                for (int iter = 0; iter < kItersPerThread; ++iter) {
+                    const size_t k = (iter < static_cast<int>(kNumKeys))
+                                         ? ((static_cast<size_t>(t) + static_cast<size_t>(iter)) % kNumKeys)
+                                         : static_cast<size_t>(rng() % kNumKeys);
+                    std::string token;
+                    const ReserveResult rr = engine_short.Reserve(keys_b[k], tenant_b, token);
+                    if (rr == ReserveResult::DUPLICATE_VALUE) {
+                        ++st.duplicate;
+                        if ((rng() & 3u) == 0u) {
+                            PexpireRedisKey(expiry_pool, keys_b[k], 1);
+                        }
+                        continue;
+                    }
+                    if (rr == ReserveResult::UNAVAILABLE) {
+                        ++st.unavailable;
+                        continue;
+                    }
+
+                    ++st.reserved;
+                    if (!IsValidFencingToken(token)) {
+                        ++st.invalid_tokens;
+                    }
+
+                    const uint64_t expire_roll = rng() % 10u;
+                    if (expire_roll < 2u) {
+                        PexpireRedisKey(expiry_pool, keys_b[k], 1);
+                        if (expire_roll == 0u) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        } else {
+                            std::this_thread::yield();
+                        }
+                    }
+
+                    if ((rng() % 10u) < 7u) {
+                        const ConfirmResult cr =
+                            engine_short.ConfirmIfOwner(keys_b[k], token, std::chrono::seconds(1));
+                        switch (cr) {
+                            case ConfirmResult::CONFIRMED:
+                                ++st.confirmed;
+                                break;
+                            case ConfirmResult::ALREADY_DONE:
+                                ++st.already_done;
+                                break;
+                            case ConfirmResult::OWNERSHIP_LOST:
+                                ++st.ownership_lost;
+                                break;
+                            case ConfirmResult::UNAVAILABLE:
+                                ++st.confirm_unavailable;
+                                break;
+                        }
+                    } else {
+                        if (engine_short.ReleaseIfOwner(keys_b[k], token)) {
+                            ++st.released_ok;
+                        } else {
+                            ++st.released_noop;
+                        }
+                    }
+                }
+            });
+        }
+
+        while (ready_count.load(std::memory_order_acquire) < kThreads) {
+            std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& th : threads) {
+            th.join();
+        }
+
+        uint64_t total_reserved_b = 0;
+        uint64_t total_confirmed_b = 0;
+        for (int t = 0; t < kThreads; ++t) {
+            const auto& st = stats_b[static_cast<size_t>(t)];
+            EXPECT_EQ(st.unavailable, 0u);
+            EXPECT_EQ(st.confirm_unavailable, 0u);
+            EXPECT_EQ(st.invalid_tokens, 0u);
+            EXPECT_EQ(st.reserved + st.duplicate, static_cast<uint64_t>(kItersPerThread));
+            EXPECT_EQ(st.reserved,
+                      st.confirmed + st.already_done + st.ownership_lost +
+                      st.released_ok + st.released_noop);
+            total_reserved_b += st.reserved;
+            total_confirmed_b += st.confirmed;
+        }
+        EXPECT_GT(total_reserved_b, 0u);
+        EXPECT_GT(total_confirmed_b, 0u);
+
+        for (size_t k = 0; k < kNumKeys; ++k) {
+            engine_short.DeleteKeyForTesting(keys_b[k]);
+        }
+    }
 }
 
 TEST_F(IdempotencyTest, RealRedis_SameOtpDifferentRecipientsDeliveredToBoth) {
