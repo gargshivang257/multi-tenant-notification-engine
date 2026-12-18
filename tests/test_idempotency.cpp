@@ -1898,3 +1898,69 @@ TEST(LeaseTableTest, ConcurrentAddRemoveIsSafe) {
     for (auto& th : threads) th.join();
     EXPECT_TRUE(table.Empty());
 }
+
+TEST(LeaseRenewTest, RealRedis_RenewOnceExtendsMatchingAndDetectsLost) {
+    IdempotencyEngine engine(
+        std::chrono::seconds(1), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    NotificationPayload p;
+    p.tenant_id = "tenant-lease-renew";
+    p.idempotency_key = "renew-key-1";
+    const std::string key = engine.BuildDedupKey(p);
+    engine.DeleteKeyForTesting(key);
+
+    std::string token;
+    ASSERT_EQ(engine.Reserve(key, p.tenant_id, token), ReserveResult::RESERVED_VALUE);
+    engine.TrackLeaseForTesting(key, token);
+
+    const uint64_t cmd_before = engine.RedisCommandCount();
+    EXPECT_EQ(engine.RenewLeasesOnce(100), 1u);
+    EXPECT_EQ(engine.LeaseRenewalsCount(), 1u);
+    EXPECT_EQ(engine.LeaseLostCount(), 0u);
+    EXPECT_EQ(engine.RedisCommandCount(), cmd_before);
+
+    // Simulate another owner taking over the key.
+    engine.DeleteKeyForTesting(key);
+    std::string token2;
+    ASSERT_EQ(engine.Reserve(key, p.tenant_id, token2), ReserveResult::RESERVED_VALUE);
+    ASSERT_NE(token, token2);
+
+    EXPECT_EQ(engine.RenewLeasesOnce(100), 0u);
+    EXPECT_EQ(engine.LeaseLostCount(), 1u);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+
+    // New owner's key must remain intact.
+    EXPECT_EQ(engine.GetDedupState(key), IdempotencyEngine::DedupState::RESERVED);
+    engine.DeleteKeyForTesting(key);
+}
+
+TEST(LeaseRenewTest, RealRedis_BatchLimitIssuesMultipleEvals) {
+    IdempotencyEngine engine(
+        std::chrono::seconds(2), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    constexpr int kKeys = 250;
+    std::vector<std::string> keys;
+    keys.reserve(kKeys);
+
+    for (int i = 0; i < kKeys; ++i) {
+        NotificationPayload p;
+        p.tenant_id = "tenant-lease-batch";
+        p.idempotency_key = "batch-" + std::to_string(i);
+        const std::string key = engine.BuildDedupKey(p);
+        std::string token;
+        ASSERT_EQ(engine.Reserve(key, p.tenant_id, token), ReserveResult::RESERVED_VALUE);
+        keys.push_back(key);
+        engine.TrackLeaseForTesting(key, token);
+    }
+
+    const size_t renewed = engine.RenewLeasesOnce(100);
+    EXPECT_EQ(renewed, static_cast<size_t>(kKeys));
+    EXPECT_EQ(engine.LeaseRenewalsCount(), 3u);  // ceil(250 / 100)
+    EXPECT_EQ(engine.LeaseLostCount(), 0u);
+
+    for (const auto& k : keys) {
+        engine.DeleteKeyForTesting(k);
+    }
+}

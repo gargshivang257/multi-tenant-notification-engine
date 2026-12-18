@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include "gateway/LeaseTable.hpp"
 #include <hiredis/hiredis.h>
 
 enum class RedisFallbackPolicy {
@@ -243,7 +244,20 @@ private:
     std::unordered_map<std::string, std::list<LruEntry>::iterator> lru_map_;
     std::atomic<bool> has_test_hook_{false};
     RedisSetNxExHook redis_test_hook_;
+public:
+    size_t RenewLeasesOnce(size_t batch_limit = 100);
+    size_t LeaseTableSize() const { return lease_table_.Size(); }
+    uint64_t LeaseRenewalsCount() const { return lease_renewals_count_.load(std::memory_order_relaxed); }
+    uint64_t LeaseLostCount() const { return lease_lost_count_.load(std::memory_order_relaxed); }
+    void TrackLeaseForTesting(const std::string& dedup_key, const std::string& token) {
+        lease_table_.Add(dedup_key, "reserved:" + token);
+    }
+
+private:
     std::atomic<uint64_t> redis_command_count_{0};
+    LeaseTable lease_table_;
+    std::atomic<uint64_t> lease_renewals_count_{0};
+    std::atomic<uint64_t> lease_lost_count_{0};
 };
 
 #endif
