@@ -14,12 +14,23 @@
 #include <openssl/evp.h>
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <random>
 #include <string_view>
 #include <thread>
 namespace {
+
+static constexpr std::string_view kReservedPrefix = "reserved:";
+
+std::string MakeReservedValue(std::string_view token) {
+    std::string value;
+    value.reserve(kReservedPrefix.size() + token.size());
+    value.append(kReservedPrefix);
+    value.append(token);
+    return value;
+}
 
 struct EvpMdCtxDeleter {
     void operator()(EVP_MD_CTX* ctx) const noexcept {
@@ -544,7 +555,7 @@ ReserveResult IdempotencyEngine::HandleRedisUnavailable(const std::string& dedup
     MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
     MetricsEngine::Instance().SetRedisFallbackActive(true);
     if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
-        const std::string reserved_value = "reserved:" + token;
+        const std::string reserved_value = MakeReservedValue(token);
         if (TryReserveLocalLru(dedup_key, reserve_ttl_, reserved_value)) {
             out_token = token;
             return ReserveResult::RESERVED_VALUE;
@@ -598,7 +609,7 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
         return HandleRedisUnavailable(dedup_key, tenant_id, token, out_token);
     }
 
-    const std::string reserved_value = "reserved:" + token;
+    const std::string reserved_value = MakeReservedValue(token);
     const std::string ttl_str = std::to_string(ttl_seconds);
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     std::array<const char*, 6> argv = {
@@ -707,7 +718,7 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
                                                 const std::string& expected_token,
                                                 std::chrono::seconds confirm_ttl) {
     const std::string expected_value =
-        expected_token.empty() ? std::string{} : ("reserved:" + expected_token);
+        expected_token.empty() ? std::string{} : MakeReservedValue(expected_token);
 
     if (!redis_pool_.IsHealthy()) {
         if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
@@ -825,9 +836,8 @@ bool IdempotencyEngine::ReleaseIfReserved(const std::string& dedup_key) {
 
     static constexpr char kReleaseLua[] =
         "local v = redis.call('GET', KEYS[1]) "
-        "if v == 'reserved' or (type(v) == 'string' and string.sub(v, 1, 9) == 'reserved:') then "
+        "if v == 'reserved' or (type(v) == 'string' and string.find(v, 'reserved:', 1, true) == 1) then "
         "return redis.call('DEL', KEYS[1]) else return 0 end";
-
 
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     std::array<const char*, 4> argv = {
@@ -853,7 +863,10 @@ bool IdempotencyEngine::ReleaseIfReserved(const std::string& dedup_key) {
 
 bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
                                        const std::string& expected_token) {
-    const std::string expected_value = "reserved:" + expected_token;
+    if (expected_token.empty()) {
+        return false;
+    }
+    const std::string expected_value = MakeReservedValue(expected_token);
     if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
         EraseLocalLruIfValueMatches(dedup_key, expected_value);
     }

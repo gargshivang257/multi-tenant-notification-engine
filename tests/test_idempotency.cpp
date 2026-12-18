@@ -761,10 +761,19 @@ TEST_F(IdempotencyTest, RealRedis_GatewayOwnershipLostIncrementsMetricAndStillRu
 
     ShardedRateLimiter limiter(1000.0, 1.0);
     auto provider = std::make_shared<GateControlledProvider>();
+    struct ReleaseGuard {
+        std::shared_ptr<GateControlledProvider> provider;
+        ~ReleaseGuard() {
+            if (provider) {
+                provider->ReleaseSend();
+            }
+        }
+    };
     WorkerPoolConfig wp_cfg;
     wp_cfg.idempotency_engine = &engine_a;
     wp_cfg.confirm_ttl = cfg.confirm_ttl;
     WorkerPool pool(1, provider, wp_cfg);
+    ReleaseGuard release_guard{provider};
     pool.Start();
 
     NotificationGateway gateway(cfg, engine_a, limiter, pool);

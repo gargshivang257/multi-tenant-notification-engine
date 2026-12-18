@@ -126,6 +126,7 @@ public:
     static constexpr size_t DEFAULT_LRU_CAPACITY = 100000;
     static constexpr std::chrono::seconds DEFAULT_CONFIRM_TTL{86400};
 
+    // Must be constructed after fork() (spawns Redis health thread and generates per-instance nonce).
     explicit IdempotencyEngine(std::chrono::seconds reserve_ttl,
                                const std::string& redis_host = "127.0.0.1",
                                int redis_port = 6379,
@@ -153,26 +154,34 @@ public:
     };
 
     // Lifecycle:
-    //   Reserve: SET <key> reserved:<token> NX EX <reserve_ttl>
-    //   Release: DEL <key>
-    //   Confirm: SET <key> done EX <confirm_ttl> (24h default, no NX)
-    ReserveResult Reserve(const std::string& dedup_key, const std::string& tenant_id);
+    //   Reserve:        SET <key> reserved:<token> NX EX <reserve_ttl> (outputs fencing token)
+    //   ReleaseIfOwner: Lua CAS DEL <key> only when value == reserved:<expected_token>
+    //   ConfirmIfOwner: Lua CAS SET <key> done EX <confirm_ttl> (24h default) when missing or owned
     ReserveResult Reserve(const std::string& dedup_key,
                           const std::string& tenant_id,
                           std::string& out_token);
-    // Legacy unconditional compatibility helpers (unused by production src/;
-    // prefer ReleaseIfOwner / ConfirmIfOwner).
-    void Release(const std::string& dedup_key);
-    bool ReleaseIfReserved(const std::string& dedup_key);
+
+    // Returns true only when Redis deleted the matching reservation; returns false when
+    // Redis is unavailable (even if the local FailOpenLRU entry was erased) or expected_token is empty.
     bool ReleaseIfOwner(const std::string& dedup_key, const std::string& expected_token);
-    bool Confirm(const std::string& dedup_key,
-                 std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
+
     ConfirmResult ConfirmIfOwner(const std::string& dedup_key,
                                  const std::string& expected_token,
                                  std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
+
+    // Used by RedisStreamConsumer PEL reclaim when breaking an expired/orphaned reservation.
+    bool ReleaseIfReserved(const std::string& dedup_key);
+
     DedupState GetDedupState(const std::string& dedup_key);
 
-    // Compatibility helper delegating to Reserve(<tenant>:<key>, tenant_id).
+    // Test-only / legacy unconditional overloads & compatibility helpers (prefer token-fenced
+    // Reserve / ReleaseIfOwner / ConfirmIfOwner in production code).
+    ReserveResult Reserve(const std::string& dedup_key, const std::string& tenant_id);
+    void Release(const std::string& dedup_key);
+    bool Confirm(const std::string& dedup_key,
+                 std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
+
+    // Test-only / legacy compatibility helper delegating to 2-arg Reserve(<tenant>:<key>, tenant_id).
     bool TryInsert(const std::string& key, const std::string& tenant_id);
 
     size_t LocalCacheSize() const;
