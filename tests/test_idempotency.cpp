@@ -1834,3 +1834,67 @@ TEST_F(IdempotencyTest, RealRedis_StopRestartChaosTest_FailOpenLruAndFailClosed)
     proxy.Stop();
 }
 #endif
+
+#include "gateway/LeaseTable.hpp"
+
+TEST(LeaseTableTest, AddSnapshotRemoveAndMatch) {
+    LeaseTable table;
+    EXPECT_TRUE(table.Empty());
+
+    const auto t0 = LeaseTable::Clock::now();
+    table.Add("k1", "reserved:100", t0);
+    table.Add("k2", "reserved:200", t0);
+    EXPECT_EQ(table.Size(), 2u);
+
+    const auto snap = table.Snapshot();
+    EXPECT_EQ(snap.size(), 2u);
+
+    // Mismatched value must not remove entry.
+    EXPECT_FALSE(table.RemoveIfMatches("k1", "reserved:999"));
+    EXPECT_EQ(table.Size(), 2u);
+
+    // Matching value removes entry.
+    EXPECT_TRUE(table.RemoveIfMatches("k1", "reserved:100"));
+    EXPECT_EQ(table.Size(), 1u);
+
+    EXPECT_TRUE(table.Remove("k2"));
+    EXPECT_FALSE(table.Remove("k2"));
+    EXPECT_TRUE(table.Empty());
+}
+
+TEST(LeaseTableTest, ReapExpiredDropsOnlyOldEntries) {
+    LeaseTable table;
+    const auto now = LeaseTable::Clock::now();
+    table.Add("old", "reserved:1", now - std::chrono::milliseconds(1500));
+    table.Add("fresh", "reserved:2", now - std::chrono::milliseconds(200));
+
+    const size_t reaped = table.ReapExpired(now, std::chrono::milliseconds(1000));
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(table.Size(), 1u);
+
+    const auto snap = table.Snapshot();
+    ASSERT_EQ(snap.size(), 1u);
+    EXPECT_EQ(snap[0].key, "fresh");
+}
+
+TEST(LeaseTableTest, ConcurrentAddRemoveIsSafe) {
+    LeaseTable table;
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 200;
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                const std::string key = "k:" + std::to_string(t) + ":" + std::to_string(i);
+                const std::string val = "reserved:" + std::to_string(t * 1000 + i);
+                table.Add(key, val);
+                (void)table.Snapshot();
+                EXPECT_TRUE(table.RemoveIfMatches(key, val));
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    EXPECT_TRUE(table.Empty());
+}
