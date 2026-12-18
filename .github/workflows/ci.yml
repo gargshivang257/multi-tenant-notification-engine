@@ -43,7 +43,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
 
       - name: Build targets
-        run: cmake --build build --target engine_tests notification_engine --parallel
+        run: cmake --build build --parallel
 
       - name: Run unit tests
         run: ctest --test-dir build --output-on-failure
@@ -96,8 +96,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             ${{ matrix.cmake_flag }}
 
-      - name: Build engine_tests
-        run: cmake --build build --target engine_tests --parallel
+      - name: Build targets
+        run: cmake --build build --parallel
 
       - name: Run unit tests under ${{ matrix.name }} sanitizer
         env:

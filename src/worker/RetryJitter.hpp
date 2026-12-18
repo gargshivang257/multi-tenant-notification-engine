@@ -17,8 +17,8 @@ public:
         );
 
        
-        double exponential_factor = base_ms * static_cast<double>(1LL << std::min(attempt, 30));
-        double upper_bound = std::min(max_backoff_ms, exponential_factor);
+        double exponential_factor = base_ms * static_cast<double>(1LL << (std::min)(attempt, 30));
+        double upper_bound = (std::min)(max_backoff_ms, exponential_factor);
 
         
         std::uniform_real_distribution<double> distribution(0.0, upper_bound);

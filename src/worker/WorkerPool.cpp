@@ -487,7 +487,12 @@ void WorkerPool::ProcessPayload(const NotificationPayload& payload, size_t worke
     }
 
     // Real downstream send attempt
-    bool delivered = target_provider->Send(payload);
+    bool delivered = false;
+    try {
+        delivered = target_provider->Send(payload);
+    } catch (...) {
+        delivered = false;
+    }
     if (delivered) [[likely]] {
         const auto enqueue_ts =
             (payload.dispatch_enqueued_at != std::chrono::steady_clock::time_point{})

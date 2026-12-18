@@ -117,6 +117,7 @@ find_package(benchmark CONFIG QUIET)
 if(NOT benchmark_FOUND)
     set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
     set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
+    set(BENCHMARK_ENABLE_WERROR OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(
         googlebenchmark
         GIT_REPOSITORY https://github.com/google/benchmark.git
@@ -124,6 +125,7 @@ if(NOT benchmark_FOUND)
     )
     FetchContent_MakeAvailable(googlebenchmark)
 endif()
+
 
 add_executable(engine_bench
     bench/bench_work_queue.cpp
