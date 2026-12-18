@@ -2081,3 +2081,50 @@ TEST(LeaseMetricsTest, PrometheusExposesLeaseAndReclaimCountersAndValidatesMaxHo
     bad.lease_max_hold = std::chrono::seconds(90);  // == 90
     EXPECT_NO_THROW(ValidateGatewayConfig(bad));
 }
+
+TEST(LeaseStressTest, RealRedis_ConcurrentReserveConfirmReleaseWithFastHeartbeat) {
+    using namespace std::chrono_literals;
+
+    LeaseConfig lease_cfg;
+    lease_cfg.heartbeat = 5ms;
+    lease_cfg.max_hold = 30s;
+
+    IdempotencyEngine engine(
+        2s, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, lease_cfg);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    constexpr int kThreads = 8;
+    constexpr int kOpsPerThread = 40;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int i = 0; i < kOpsPerThread; ++i) {
+                NotificationPayload p;
+                p.tenant_id = "tenant-lease-stress-" + std::to_string(t);
+                p.idempotency_key = "op-" + std::to_string(i);
+                const std::string key = engine.BuildDedupKey(p);
+                engine.DeleteKeyForTesting(key);
+
+                std::string token;
+                ASSERT_EQ(engine.Reserve(key, p.tenant_id, token), ReserveResult::RESERVED_VALUE);
+                if ((i % 2) == 0) {
+                    EXPECT_EQ(engine.ConfirmIfOwner(key, token, std::chrono::seconds(60)),
+                              ConfirmResult::CONFIRMED);
+                } else {
+                    EXPECT_TRUE(engine.ReleaseIfOwner(key, token));
+                }
+                engine.DeleteKeyForTesting(key);
+            }
+        });
+    }
+
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+    EXPECT_EQ(engine.LeaseLostCount(), 0u);
+}
