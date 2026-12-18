@@ -97,7 +97,6 @@ private:
         NotificationPayload payload;
         bool is_critical{false};
         bool is_reclaimed{false};
-        bool allow_release_reserved{false};
         std::chrono::steady_clock::time_point first_deferred_at{};
     };
 
