@@ -122,6 +122,13 @@ private:
     int slot_{-1};
 };
 
+struct LeaseConfig {
+    // < 0ms => auto (reserve_ttl / 3); 0ms => disabled (test hook).
+    std::chrono::milliseconds heartbeat{-1};
+    std::chrono::milliseconds max_hold{std::chrono::seconds(300)};
+    size_t batch_limit{100};
+};
+
 class IdempotencyEngine {
 public:
     static constexpr size_t DEFAULT_LRU_CAPACITY = 100000;
@@ -133,8 +140,9 @@ public:
                                int redis_port = 6379,
                                RedisFallbackPolicy fallback_policy = RedisFallbackPolicy::FailClosed,
                                size_t lru_capacity = DEFAULT_LRU_CAPACITY,
-                               RedisReconnectConfig reconnect_cfg = {});
-    ~IdempotencyEngine() = default;
+                               RedisReconnectConfig reconnect_cfg = {},
+                               LeaseConfig lease_cfg = {});
+    ~IdempotencyEngine();
 
     IdempotencyEngine(const IdempotencyEngine&) = delete;
     IdempotencyEngine& operator=(const IdempotencyEngine&) = delete;
@@ -258,6 +266,15 @@ private:
     LeaseTable lease_table_;
     std::atomic<uint64_t> lease_renewals_count_{0};
     std::atomic<uint64_t> lease_lost_count_{0};
+
+    void LeaseKeeperLoop();
+    std::chrono::milliseconds lease_heartbeat_{0};
+    std::chrono::milliseconds lease_max_hold_{0};
+    size_t lease_batch_limit_{100};
+    std::mutex lease_cv_mutex_;
+    std::condition_variable lease_cv_;
+    bool lease_stop_{false};
+    std::thread lease_keeper_thread_;
 };
 
 #endif

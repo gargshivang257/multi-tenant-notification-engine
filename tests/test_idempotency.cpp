@@ -1964,3 +1964,36 @@ TEST(LeaseRenewTest, RealRedis_BatchLimitIssuesMultipleEvals) {
         engine.DeleteKeyForTesting(k);
     }
 }
+
+TEST(LeaseKeeperTest, RealRedis_KeeperRenewsPastTtlAndReapsAtMaxHold) {
+    using namespace std::chrono_literals;
+
+    LeaseConfig lease_cfg;
+    lease_cfg.heartbeat = 200ms;
+    lease_cfg.max_hold = 1000ms;
+
+    IdempotencyEngine engine(
+        1s, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, lease_cfg);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    NotificationPayload p;
+    p.tenant_id = "tenant-keeper";
+    p.idempotency_key = "keeper-key-1";
+    const std::string key = engine.BuildDedupKey(p);
+    engine.DeleteKeyForTesting(key);
+
+    std::string token;
+    ASSERT_EQ(engine.Reserve(key, p.tenant_id, token), ReserveResult::RESERVED_VALUE);
+    engine.TrackLeaseForTesting(key, token);
+
+    // Wait 700ms (< max_hold, multiple heartbeats): still tracked and renewed.
+    std::this_thread::sleep_for(700ms);
+    EXPECT_EQ(engine.GetDedupState(key), IdempotencyEngine::DedupState::RESERVED);
+    EXPECT_GE(engine.LeaseRenewalsCount(), 2u);
+
+    // Wait past max_hold (1s) + reserve_ttl (1s) + margin (~2.3s more): reaped and expired.
+    std::this_thread::sleep_for(2300ms);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+    EXPECT_EQ(engine.GetDedupState(key), IdempotencyEngine::DedupState::MISSING);
+}

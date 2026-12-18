@@ -346,12 +346,53 @@ IdempotencyEngine::IdempotencyEngine(std::chrono::seconds reserve_ttl,
                                      int redis_port,
                                      RedisFallbackPolicy fallback_policy,
                                      size_t lru_capacity,
-                                     RedisReconnectConfig reconnect_cfg)
+                                     RedisReconnectConfig reconnect_cfg,
+                                     LeaseConfig lease_cfg)
     : redis_pool_(redis_host, redis_port, reconnect_cfg, /*report_fallback_metric=*/true),
       reserve_ttl_(reserve_ttl),
       fallback_policy_(fallback_policy),
       lru_capacity_(lru_capacity),
-      instance_nonce_hex_(GenerateInstanceNonceHex()) {}
+      instance_nonce_hex_(GenerateInstanceNonceHex()),
+      lease_max_hold_(lease_cfg.max_hold),
+      lease_batch_limit_(lease_cfg.batch_limit == 0 ? 100 : lease_cfg.batch_limit) {
+    if (lease_cfg.heartbeat.count() < 0) {
+        const auto ttl_ms = std::chrono::duration_cast<std::chrono::milliseconds>(reserve_ttl_);
+        lease_heartbeat_ = std::max(std::chrono::milliseconds(1), ttl_ms / 3);
+    } else {
+        lease_heartbeat_ = lease_cfg.heartbeat;
+    }
+
+    if (lease_heartbeat_.count() > 0) {
+        lease_keeper_thread_ = std::thread(&IdempotencyEngine::LeaseKeeperLoop, this);
+    }
+}
+
+IdempotencyEngine::~IdempotencyEngine() {
+    if (lease_keeper_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(lease_cv_mutex_);
+            lease_stop_ = true;
+        }
+        lease_cv_.notify_all();
+        lease_keeper_thread_.join();
+    }
+}
+
+void IdempotencyEngine::LeaseKeeperLoop() {
+    std::unique_lock<std::mutex> lock(lease_cv_mutex_);
+    while (!lease_stop_) {
+        lease_cv_.wait_for(lock, lease_heartbeat_, [this] { return lease_stop_; });
+        if (lease_stop_) {
+            break;
+        }
+        lock.unlock();
+        if (lease_max_hold_.count() > 0) {
+            lease_table_.ReapExpired(LeaseTable::Clock::now(), lease_max_hold_);
+        }
+        RenewLeasesOnce(lease_batch_limit_);
+        lock.lock();
+    }
+}
 
 std::string IdempotencyEngine::GenerateDedupToken() {
     const uint64_t seq = token_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
