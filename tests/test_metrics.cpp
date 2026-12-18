@@ -252,3 +252,18 @@ TEST_F(MetricsTest, MockProviderLatencyDistributionRespectsConfiguredJitter) {
     EXPECT_GE(avg_ms, 6.0);
     EXPECT_LE(avg_ms, 30.0);
 }
+
+TEST_F(MetricsTest, IdempotencyOwnershipLostCounterExposedInPrometheusAndReset) {
+    EXPECT_EQ(MetricsEngine::Instance().GetIdempotencyOwnershipLostCount(), 0u);
+    MetricsEngine::Instance().IncrementIdempotencyOwnershipLost();
+    MetricsEngine::Instance().IncrementIdempotencyOwnershipLost();
+    EXPECT_EQ(MetricsEngine::Instance().GetIdempotencyOwnershipLostCount(), 2u);
+
+    const std::string prom = MetricsEngine::Instance().GeneratePrometheusFormat();
+    EXPECT_NE(prom.find("# HELP notification_idempotency_ownership_lost_total "), std::string::npos);
+    EXPECT_NE(prom.find("# TYPE notification_idempotency_ownership_lost_total counter"), std::string::npos);
+    EXPECT_NE(prom.find("notification_idempotency_ownership_lost_total 2"), std::string::npos);
+
+    MetricsEngine::Instance().ResetForTesting();
+    EXPECT_EQ(MetricsEngine::Instance().GetIdempotencyOwnershipLostCount(), 0u);
+}

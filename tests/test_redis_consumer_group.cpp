@@ -98,6 +98,7 @@ public:
             cv_.wait(lock, [this]() { return released_; });
         }
         delivered_ids_.push_back(payload.message_id);
+        delivered_tokens_.push_back(payload.dedup_token);
         cv_.notify_all();
         return true;
     }
@@ -130,6 +131,11 @@ public:
         return delivered_ids_;
     }
 
+    std::vector<std::string> DeliveredTokens() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return delivered_tokens_;
+    }
+
     size_t CallCount() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return calls_;
@@ -144,6 +150,7 @@ private:
     bool waiting_in_send_{false};
     bool always_fail_{false};
     std::vector<std::string> delivered_ids_;
+    std::vector<std::string> delivered_tokens_;
 };
 
 class RedisConsumerGroupTest : public ::testing::Test {
@@ -441,6 +448,97 @@ TEST_F(RedisConsumerGroupTest, RealRedis_ConsumerGroupDeadLettersAfterRetriesAnd
     EXPECT_EQ(*final_pending, 0u);
 
     pool.GetDlqManager().ClearForTesting();
+    DeleteRedisKey(admin_pool, stream_key);
+    idempotency.DeleteKeyForTesting(dedup_key);
+}
+
+TEST_F(RedisConsumerGroupTest, RealRedis_StreamConsumerPropagatesFencingTokenAndConfirmsDone) {
+    ScopedLogSuppressor suppress;
+    const std::string tag = UniqueCgTag();
+    const std::string stream_key = "stream:cg:token:" + tag;
+    const std::string group_name = "grp-token-" + tag;
+    const std::string tenant = "tenant-cg-token-" + tag;
+
+    RedisConnectionPool admin_pool("127.0.0.1", 6379);
+    ASSERT_TRUE(admin_pool.HasAnyConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+    DeleteRedisKey(admin_pool, stream_key);
+
+    GatewayConfig gw_cfg;
+    gw_cfg.reserve_ttl = std::chrono::seconds(30);
+    gw_cfg.max_message_age = std::chrono::seconds(10);
+    gw_cfg.max_attempt_timeout = std::chrono::seconds(10);
+    gw_cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    IdempotencyEngine idempotency(
+        gw_cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(idempotency.HasRedisConnection());
+
+    NotificationPayload payload{
+        "cg-token-msg-1",
+        tenant,
+        "+15557770001",
+        "SMS",
+        "Stream fencing token propagation test",
+        0,
+        std::chrono::steady_clock::now(),
+        "cg-token-idem-" + tag,
+        "otp_tpl"
+    };
+    const std::string dedup_key = idempotency.BuildDedupKey(payload);
+    idempotency.DeleteKeyForTesting(dedup_key);
+    ASSERT_TRUE(RedisStreamConsumer::PublishPayload(admin_pool, stream_key, payload, true).has_value());
+
+    ShardedRateLimiter limiter(1000.0, 1.0);
+    limiter.SetTenantQuota(tenant, 1000.0, 1000.0);
+
+    auto provider = std::make_shared<GatedRecordingProvider>(0);
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.idempotency_engine = &idempotency;
+    wp_cfg.confirm_ttl = gw_cfg.confirm_ttl;
+    WorkerPool pool(2, provider, wp_cfg);
+    pool.Start();
+
+    NotificationGateway gateway(gw_cfg, idempotency, limiter, pool);
+
+    RedisStreamConsumerConfig cfg;
+    cfg.stream_key = stream_key;
+    cfg.group_name = group_name;
+    cfg.consumer_name = "token-consumer-1";
+    cfg.start_id = "0";
+    cfg.block_ms = std::chrono::milliseconds(25);
+    cfg.min_idle_ms = std::chrono::milliseconds(250);
+    cfg.reclaim_interval = std::chrono::milliseconds(50);
+
+    RedisStreamConsumer consumer(cfg, gateway, idempotency, pool);
+    ASSERT_TRUE(consumer.Start());
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto pending = RedisStreamConsumer::GetPendingCount(admin_pool, stream_key, group_name);
+        if (consumer.GetStats().acked_count >= 1u &&
+            pending.has_value() && *pending == 0u) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    consumer.GracefulShutdown(std::chrono::seconds(5));
+
+    EXPECT_EQ(provider->DeliveredIds(), std::vector<std::string>{"cg-token-msg-1"});
+    const auto delivered_tokens = provider->DeliveredTokens();
+    ASSERT_EQ(delivered_tokens.size(), 1u);
+    EXPECT_FALSE(delivered_tokens[0].empty());
+    EXPECT_EQ(idempotency.GetValueForTesting(dedup_key), std::optional<std::string>("done"));
+    EXPECT_EQ(MetricsEngine::Instance().GetIdempotencyOwnershipLostCount(), 0u);
+    EXPECT_EQ(consumer.GetStats().submitted_accepted_count, 1u);
+    EXPECT_EQ(consumer.GetStats().acked_count, 1u);
+    EXPECT_EQ(pool.GetDlqManager().GetTotalRoutedCount(), 0u);
+
+    const auto final_pending =
+        RedisStreamConsumer::GetPendingCount(admin_pool, stream_key, group_name);
+    ASSERT_TRUE(final_pending.has_value());
+    EXPECT_EQ(*final_pending, 0u);
+
     DeleteRedisKey(admin_pool, stream_key);
     idempotency.DeleteKeyForTesting(dedup_key);
 }

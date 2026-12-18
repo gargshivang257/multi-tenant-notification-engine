@@ -188,7 +188,13 @@ bool WorkerPool::DelayHeapEmpty() {
 
 bool WorkerPool::ConfirmTerminal(const NotificationPayload& payload) {
     if (config_.idempotency_engine != nullptr && !payload.dedup_key.empty()) {
-        return config_.idempotency_engine->Confirm(payload.dedup_key, config_.confirm_ttl);
+        const ConfirmResult res = config_.idempotency_engine->ConfirmIfOwner(
+            payload.dedup_key, payload.dedup_token, config_.confirm_ttl);
+        if (res == ConfirmResult::OWNERSHIP_LOST) {
+            MetricsEngine::Instance().IncrementIdempotencyOwnershipLost();
+            return true;
+        }
+        return res != ConfirmResult::UNAVAILABLE;
     }
     return true;
 }
@@ -201,7 +207,7 @@ void WorkerPool::DeadLetterAndConfirm(const NotificationPayload& payload,
     if (payload.leave_pending_on_shutdown && persist_res == DlqPersistResult::MEMORY_ONLY) {
         // Not persisted to a durable DLQ sink: keep stream PEL entry unacked for reclaim.
         if (config_.idempotency_engine != nullptr && !payload.dedup_key.empty()) {
-            config_.idempotency_engine->ReleaseIfReserved(payload.dedup_key);
+            config_.idempotency_engine->ReleaseIfOwner(payload.dedup_key, payload.dedup_token);
         }
         return;
     }
@@ -214,7 +220,7 @@ void WorkerPool::AbandonOrDeadLetterOnShutdown(const NotificationPayload& payloa
     if (payload.leave_pending_on_shutdown) {
         // Stream-backed entry unfinished during shutdown: leave unacked in PEL for another instance.
         if (config_.idempotency_engine != nullptr && !payload.dedup_key.empty()) {
-            config_.idempotency_engine->ReleaseIfReserved(payload.dedup_key);
+            config_.idempotency_engine->ReleaseIfOwner(payload.dedup_key, payload.dedup_token);
         }
         return;
     }
