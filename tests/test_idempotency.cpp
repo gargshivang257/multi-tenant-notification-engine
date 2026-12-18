@@ -1997,3 +1997,56 @@ TEST(LeaseKeeperTest, RealRedis_KeeperRenewsPastTtlAndReapsAtMaxHold) {
     EXPECT_EQ(engine.LeaseTableSize(), 0u);
     EXPECT_EQ(engine.GetDedupState(key), IdempotencyEngine::DedupState::MISSING);
 }
+
+TEST(LeaseLifecycleTest, RealRedis_AutoTrackSurvives2_5xTtlAndUntracksOnConfirmAndRelease) {
+    using namespace std::chrono_literals;
+
+    LeaseConfig lease_cfg;
+    lease_cfg.heartbeat = 200ms;
+    lease_cfg.max_hold = 10s;
+
+    IdempotencyEngine engine(
+        1s, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, lease_cfg);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    // 1. Tracked key survives 2.5x TTL (2.5s), then ConfirmIfOwner transitions to DONE and empties table.
+    NotificationPayload p1;
+    p1.tenant_id = "tenant-lifecycle";
+    p1.idempotency_key = "lc-confirm-1";
+    const std::string k1 = engine.BuildDedupKey(p1);
+    engine.DeleteKeyForTesting(k1);
+
+    std::string tok1;
+    ASSERT_EQ(engine.Reserve(k1, p1.tenant_id, tok1), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(engine.LeaseTableSize(), 1u);
+
+    std::this_thread::sleep_for(2500ms);
+    EXPECT_EQ(engine.GetDedupState(k1), IdempotencyEngine::DedupState::RESERVED);
+    EXPECT_EQ(engine.LeaseLostCount(), 0u);
+
+    EXPECT_EQ(engine.ConfirmIfOwner(k1, tok1, std::chrono::seconds(86400)), ConfirmResult::CONFIRMED);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+    EXPECT_EQ(engine.GetDedupState(k1), IdempotencyEngine::DedupState::DONE);
+
+    // 2. After ReleaseIfOwner, key stays MISSING across 3+ heartbeats (not resurrected).
+    NotificationPayload p2;
+    p2.tenant_id = "tenant-lifecycle";
+    p2.idempotency_key = "lc-release-1";
+    const std::string k2 = engine.BuildDedupKey(p2);
+    engine.DeleteKeyForTesting(k2);
+
+    std::string tok2;
+    ASSERT_EQ(engine.Reserve(k2, p2.tenant_id, tok2), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(engine.LeaseTableSize(), 1u);
+
+    EXPECT_TRUE(engine.ReleaseIfOwner(k2, tok2));
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+
+    std::this_thread::sleep_for(800ms);  // > 3 heartbeats
+    EXPECT_EQ(engine.GetDedupState(k2), IdempotencyEngine::DedupState::MISSING);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+
+    engine.DeleteKeyForTesting(k1);
+    engine.DeleteKeyForTesting(k2);
+}

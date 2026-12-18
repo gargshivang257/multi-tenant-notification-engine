@@ -679,6 +679,7 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
     }
     freeReplyObject(reply);
     if (reserved) {
+        lease_table_.Add(dedup_key, reserved_value);
         out_token = std::move(token);
         return ReserveResult::RESERVED_VALUE;
     }
@@ -827,6 +828,9 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
         }
     }
     freeReplyObject(reply);
+    if (result != ConfirmResult::UNAVAILABLE) {
+        lease_table_.RemoveIfMatches(dedup_key, expected_value);
+    }
     return result;
 }
 
@@ -951,6 +955,7 @@ bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
 
     const bool deleted = (reply->type == REDIS_REPLY_INTEGER && reply->integer == 1);
     freeReplyObject(reply);
+    lease_table_.RemoveIfMatches(dedup_key, expected_value);
     return deleted;
 }
 
