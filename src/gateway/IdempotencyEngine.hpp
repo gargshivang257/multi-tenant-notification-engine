@@ -179,7 +179,6 @@ public:
                                  std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
 
     // Used by RedisStreamConsumer PEL reclaim when breaking an expired/orphaned reservation.
-    bool ReleaseIfReserved(const std::string& dedup_key);
 
     DedupState GetDedupState(const std::string& dedup_key);
 

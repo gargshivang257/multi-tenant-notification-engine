@@ -1920,10 +1920,15 @@ TEST(LeaseRenewTest, RealRedis_RenewOnceExtendsMatchingAndDetectsLost) {
     EXPECT_EQ(engine.LeaseLostCount(), 0u);
     EXPECT_EQ(engine.RedisCommandCount(), cmd_before);
 
-    // Simulate another owner taking over the key.
+    // Simulate another owner (peer instance) taking over the key.
+    LeaseConfig peer_lease_cfg;
+    peer_lease_cfg.heartbeat = std::chrono::milliseconds(0);
+    IdempotencyEngine peer_engine(
+        std::chrono::seconds(1), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, peer_lease_cfg);
     engine.DeleteKeyForTesting(key);
     std::string token2;
-    ASSERT_EQ(engine.Reserve(key, p.tenant_id, token2), ReserveResult::RESERVED_VALUE);
+    ASSERT_EQ(peer_engine.Reserve(key, p.tenant_id, token2), ReserveResult::RESERVED_VALUE);
     ASSERT_NE(token, token2);
 
     EXPECT_EQ(engine.RenewLeasesOnce(100), 0u);

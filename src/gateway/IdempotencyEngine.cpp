@@ -867,44 +867,6 @@ IdempotencyEngine::DedupState IdempotencyEngine::GetDedupState(const std::string
     return state;
 }
 
-bool IdempotencyEngine::ReleaseIfReserved(const std::string& dedup_key) {
-    EraseLocalLru(dedup_key);
-    if (!redis_pool_.IsHealthy()) {
-        return false;
-    }
-
-    ScopedRedisSlot scoped_conn(redis_pool_);
-    redisContext* ctx = scoped_conn.Context();
-    if (ctx == nullptr) {
-        return false;
-    }
-
-    static constexpr char kReleaseLua[] =
-        "local v = redis.call('GET', KEYS[1]) "
-        "if v == 'reserved' or (type(v) == 'string' and string.find(v, 'reserved:', 1, true) == 1) then "
-        "return redis.call('DEL', KEYS[1]) else return 0 end";
-
-    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
-    std::array<const char*, 4> argv = {
-        "EVAL", kReleaseLua, "1", dedup_key.c_str()
-    };
-    const std::array<size_t, 4> argvlen = {
-        4, sizeof(kReleaseLua) - 1, 1, dedup_key.size()
-    };
-    redisReply* reply = static_cast<redisReply*>(
-        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
-    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) {
-        if (reply != nullptr) {
-            freeReplyObject(reply);
-        }
-        scoped_conn.InvalidateAndRelease();
-        return false;
-    }
-
-    const bool deleted = (reply->type == REDIS_REPLY_INTEGER && reply->integer == 1);
-    freeReplyObject(reply);
-    return deleted;
-}
 
 bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
                                        const std::string& expected_token) {
