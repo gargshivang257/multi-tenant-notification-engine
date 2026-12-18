@@ -2055,3 +2055,29 @@ TEST(LeaseLifecycleTest, RealRedis_AutoTrackSurvives2_5xTtlAndUntracksOnConfirmA
     engine.DeleteKeyForTesting(k1);
     engine.DeleteKeyForTesting(k2);
 }
+
+TEST(LeaseMetricsTest, PrometheusExposesLeaseAndReclaimCountersAndValidatesMaxHold) {
+    auto& metrics = MetricsEngine::Instance();
+    const uint64_t r0 = metrics.GetLeaseRenewalsTotal();
+    const uint64_t l0 = metrics.GetLeaseLostTotal();
+    const uint64_t d0 = metrics.GetReclaimDeferredTotal();
+
+    metrics.RecordLeaseRenewal(3);
+    metrics.RecordLeaseLost(1);
+    metrics.RecordReclaimDeferred(2);
+
+    const std::string prom = metrics.GeneratePrometheusFormat();
+    EXPECT_NE(prom.find("notification_lease_renewals_total " + std::to_string(r0 + 3)), std::string::npos);
+    EXPECT_NE(prom.find("notification_lease_lost_total " + std::to_string(l0 + 1)), std::string::npos);
+    EXPECT_NE(prom.find("notification_reclaim_deferred_total " + std::to_string(d0 + 2)), std::string::npos);
+
+    GatewayConfig bad;
+    bad.reserve_ttl = std::chrono::seconds(300);
+    bad.max_message_age = std::chrono::seconds(60);
+    bad.max_attempt_timeout = std::chrono::seconds(30);
+    bad.lease_max_hold = std::chrono::seconds(89);  // < 90
+    EXPECT_THROW(ValidateGatewayConfig(bad), std::invalid_argument);
+
+    bad.lease_max_hold = std::chrono::seconds(90);  // == 90
+    EXPECT_NO_THROW(ValidateGatewayConfig(bad));
+}

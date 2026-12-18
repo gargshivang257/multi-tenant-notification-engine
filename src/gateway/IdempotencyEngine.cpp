@@ -1059,6 +1059,7 @@ size_t IdempotencyEngine::RenewLeasesOnce(size_t batch_limit) {
 
         // Count lease renewal commands separately from redis_command_count_.
         lease_renewals_count_.fetch_add(1, std::memory_order_relaxed);
+        MetricsEngine::Instance().RecordLeaseRenewal();
 
         redisReply* reply = static_cast<redisReply*>(
             redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
@@ -1081,6 +1082,7 @@ size_t IdempotencyEngine::RenewLeasesOnce(size_t batch_limit) {
                 // Only count as lost if still tracked with the same value.
                 if (lease_table_.RemoveIfMatches(entry.key, entry.value)) {
                     lease_lost_count_.fetch_add(1, std::memory_order_relaxed);
+                    MetricsEngine::Instance().RecordLeaseLost();
                 }
             }
         }

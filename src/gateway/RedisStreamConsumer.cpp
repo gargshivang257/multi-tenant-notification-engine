@@ -1,4 +1,5 @@
 #include "gateway/RedisStreamConsumer.hpp"
+#include "gateway/MetricsEngine.hpp"
 #include "gateway/Logger.hpp"
 
 #include <algorithm>
