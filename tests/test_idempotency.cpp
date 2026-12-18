@@ -8,12 +8,14 @@
 #include "worker/WorkerPool.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -79,6 +81,24 @@ std::string UniqueTestTag() {
 #else
     return std::to_string(now);
 #endif
+}
+
+bool IsValidFencingToken(std::string_view token) {
+    const size_t dash = token.find('-');
+    if (dash != 16 || dash + 1 >= token.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < dash; ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(token[i]))) {
+            return false;
+        }
+    }
+    for (size_t i = dash + 1; i < token.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(token[i]))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 class IdempotencyTest : public ::testing::Test {
@@ -242,9 +262,153 @@ TEST_F(IdempotencyTest, StartupConfigValidationRejectsInvalidReserveTtl) {
     EXPECT_NO_THROW(NotificationGateway(valid_cfg, engine, limiter, pool));
 }
 
+TEST_F(IdempotencyTest, ReserveGeneratesDistinctFencingTokensViaHookAndLru) {
+    // 1. Hook-backed Reserve generates distinct <nonce-hex>-<seq> tokens per call and per instance
+    IdempotencyEngine engine1(std::chrono::seconds(60), "127.0.0.1", 6399);
+    IdempotencyEngine engine2(std::chrono::seconds(60), "127.0.0.1", 6399);
+
+    std::mutex hook_mutex;
+    std::unordered_set<std::string> seen_keys;
+    auto install_hook = [&](IdempotencyEngine& eng) {
+        eng.SetRedisHookForTesting([&](const std::string& key, long long) -> std::optional<bool> {
+            std::lock_guard<std::mutex> lock(hook_mutex);
+            return seen_keys.insert(key).second;
+        });
+    };
+    install_hook(engine1);
+    install_hook(engine2);
+
+    std::string tok1;
+    std::string tok2;
+    std::string dup_tok = "stale";
+    EXPECT_EQ(engine1.Reserve("t1:tok-1", "t1", tok1), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(engine1.Reserve("t1:tok-2", "t1", tok2), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(engine1.Reserve("t1:tok-1", "t1", dup_tok), ReserveResult::DUPLICATE_VALUE);
+
+    EXPECT_TRUE(IsValidFencingToken(tok1));
+    EXPECT_TRUE(IsValidFencingToken(tok2));
+    EXPECT_NE(tok1, tok2);
+    EXPECT_EQ(tok1.substr(0, 16), tok2.substr(0, 16));
+    EXPECT_TRUE(dup_tok.empty());
+
+    std::string tok_other_instance;
+    EXPECT_EQ(engine2.Reserve("t1:tok-3", "t1", tok_other_instance), ReserveResult::RESERVED_VALUE);
+    EXPECT_TRUE(IsValidFencingToken(tok_other_instance));
+    EXPECT_NE(tok_other_instance.substr(0, 16), tok1.substr(0, 16));
+
+    // Concurrent Reserve calls on one instance must produce strictly distinct tokens
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 50;
+    std::mutex tokens_mutex;
+    std::unordered_set<std::string> concurrent_tokens;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int i = 0; i < kPerThread; ++i) {
+                std::string tok;
+                const std::string key = "t1:conc-" + std::to_string(t) + "-" + std::to_string(i);
+                ASSERT_EQ(engine1.Reserve(key, "t1", tok), ReserveResult::RESERVED_VALUE);
+                ASSERT_TRUE(IsValidFencingToken(tok));
+                std::lock_guard<std::mutex> lock(tokens_mutex);
+                concurrent_tokens.insert(std::move(tok));
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(concurrent_tokens.size(), static_cast<size_t>(kThreads * kPerThread));
+
+    // 2. FailOpenLRU fallback path outputs distinct tokens and clears out_token on duplicate
+    IdempotencyEngine lru_engine(
+        std::chrono::seconds(60), "127.0.0.1", 6399, RedisFallbackPolicy::FailOpenLRU, 16);
+    std::string lru_tok1;
+    std::string lru_dup = "stale";
+    std::string lru_tok2;
+    EXPECT_EQ(lru_engine.Reserve("t1:lru-1", "t1", lru_tok1), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(lru_engine.Reserve("t1:lru-1", "t1", lru_dup), ReserveResult::DUPLICATE_VALUE);
+    EXPECT_TRUE(IsValidFencingToken(lru_tok1));
+    EXPECT_TRUE(lru_dup.empty());
+
+    lru_engine.Release("t1:lru-1");
+    EXPECT_EQ(lru_engine.Reserve("t1:lru-1", "t1", lru_tok2), ReserveResult::RESERVED_VALUE);
+    EXPECT_TRUE(IsValidFencingToken(lru_tok2));
+    EXPECT_NE(lru_tok1, lru_tok2);
+
+    // 3. FailClosed path clears out_token on UNAVAILABLE
+    IdempotencyEngine fc_engine(
+        std::chrono::seconds(60), "127.0.0.1", 6399, RedisFallbackPolicy::FailClosed);
+    std::string fc_tok = "stale";
+    EXPECT_EQ(fc_engine.Reserve("t1:fc-1", "t1", fc_tok), ReserveResult::UNAVAILABLE);
+    EXPECT_TRUE(fc_tok.empty());
+}
+
 // ============================================================================
 // Real Redis (localhost:6379) Step 3 Integration Tests
 // ============================================================================
+
+TEST_F(IdempotencyTest, RealRedis_ReserveGeneratesDistinctTokensAndStoresPrefixedValue) {
+    ScopedLogSuppressor suppress;
+    IdempotencyEngine engine(std::chrono::seconds(30), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    IdempotencyEngine engine2(std::chrono::seconds(30), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine2.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-token-" + tag;
+    const std::string k1 = tenant + ":k1";
+    const std::string k2 = tenant + ":k2";
+    const std::string k3 = tenant + ":k3";
+    const std::string k4 = tenant + ":k4";
+
+    engine.DeleteKeyForTesting(k1);
+    engine.DeleteKeyForTesting(k2);
+    engine.DeleteKeyForTesting(k3);
+    engine.DeleteKeyForTesting(k4);
+
+    std::string token1;
+    std::string token2;
+    std::string dup_token = "should-be-cleared";
+    std::string token4;
+
+    ASSERT_EQ(engine.Reserve(k1, tenant, token1), ReserveResult::RESERVED_VALUE);
+    EXPECT_TRUE(IsValidFencingToken(token1));
+    EXPECT_EQ(engine.GetValueForTesting(k1), std::optional<std::string>("reserved:" + token1));
+
+    ASSERT_EQ(engine.Reserve(k2, tenant, token2), ReserveResult::RESERVED_VALUE);
+    EXPECT_TRUE(IsValidFencingToken(token2));
+    EXPECT_NE(token1, token2);
+    EXPECT_EQ(token1.substr(0, 16), token2.substr(0, 16));
+    EXPECT_EQ(engine.GetValueForTesting(k2), std::optional<std::string>("reserved:" + token2));
+
+    // Duplicate reservation must leave existing Redis value intact and clear out_token
+    EXPECT_EQ(engine.Reserve(k1, tenant, dup_token), ReserveResult::DUPLICATE_VALUE);
+    EXPECT_TRUE(dup_token.empty());
+    EXPECT_EQ(engine.GetValueForTesting(k1), std::optional<std::string>("reserved:" + token1));
+
+    // Existing 2-arg Reserve overload delegates and writes "reserved:<token>"
+    ASSERT_EQ(engine.Reserve(k3, tenant), ReserveResult::RESERVED_VALUE);
+    const auto val3 = engine.GetValueForTesting(k3);
+    ASSERT_TRUE(val3.has_value());
+    EXPECT_TRUE(val3->starts_with("reserved:"));
+    const std::string token3 = val3->substr(std::string_view("reserved:").size());
+    EXPECT_TRUE(IsValidFencingToken(token3));
+    EXPECT_NE(token3, token1);
+    EXPECT_NE(token3, token2);
+
+    // Distinct engine instance produces a different 64-bit random nonce prefix
+    ASSERT_EQ(engine2.Reserve(k4, tenant, token4), ReserveResult::RESERVED_VALUE);
+    EXPECT_TRUE(IsValidFencingToken(token4));
+    EXPECT_NE(token4.substr(0, 16), token1.substr(0, 16));
+    EXPECT_EQ(engine2.GetValueForTesting(k4), std::optional<std::string>("reserved:" + token4));
+
+    engine.DeleteKeyForTesting(k1);
+    engine.DeleteKeyForTesting(k2);
+    engine.DeleteKeyForTesting(k3);
+    engine.DeleteKeyForTesting(k4);
+}
 
 TEST_F(IdempotencyTest, RealRedis_SameOtpDifferentRecipientsDeliveredToBoth) {
     ScopedLogSuppressor suppress;
@@ -417,7 +581,12 @@ TEST_F(IdempotencyTest, RealRedis_FullQueueRejectedReleasesReservationAndRetryDe
     // Simulate concurrent queue saturation after Reserve succeeds and before EnqueuePayload:
     // filler2 takes the 2nd slot, so target's EnqueuePayload fails and must DEL target_key.
     gateway.SetAfterReserveHookForTesting([&]() {
-        EXPECT_EQ(engine.GetValueForTesting(target_key), std::optional<std::string>("reserved"));
+        const auto val = engine.GetValueForTesting(target_key);
+        EXPECT_TRUE(val.has_value());
+        if (val.has_value()) {
+            EXPECT_TRUE(val->starts_with("reserved:"));
+            EXPECT_TRUE(IsValidFencingToken(std::string_view(*val).substr(std::string_view("reserved:").size())));
+        }
         EXPECT_TRUE(pool.EnqueuePayload(filler2, true));
     });
     EXPECT_EQ(gateway.Submit(target, true), SubmitStatus::BACKPRESSURE_DROPPED);
@@ -468,7 +637,7 @@ TEST_F(IdempotencyTest, RealRedis_ForkKill9AfterAcceptRetryAfterReserveTtlDelive
     ASSERT_GE(pid, 0);
 
     if (pid == 0) {
-        // Child process: accept the message (SET reserved NX EX 1) and block before delivery/confirm
+        // Child process: accept the message (SET reserved:<token> NX EX 1) and block before delivery/confirm
         close(pipefd[0]);
 
         class BlockingProvider : public NotificationProvider {
@@ -537,7 +706,10 @@ TEST_F(IdempotencyTest, RealRedis_ForkKill9AfterAcceptRetryAfterReserveTtlDelive
 
     IdempotencyEngine restart_engine(restart_cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
     ASSERT_TRUE(restart_engine.HasRedisConnection());
-    EXPECT_EQ(restart_engine.GetValueForTesting(expected_redis_key), std::optional<std::string>("reserved"));
+    const auto reserved_val = restart_engine.GetValueForTesting(expected_redis_key);
+    ASSERT_TRUE(reserved_val.has_value());
+    EXPECT_TRUE(reserved_val->starts_with("reserved:"));
+    EXPECT_TRUE(IsValidFencingToken(std::string_view(*reserved_val).substr(std::string_view("reserved:").size())));
 
     ShardedRateLimiter restart_limiter(1000.0, 1.0);
     auto restart_provider = std::make_shared<RecordingProvider>();
@@ -857,14 +1029,20 @@ TEST_F(IdempotencyTest, RealRedis_StopRestartChaosTest_FailOpenLruAndFailClosed)
     fail_open_engine.DeleteKeyForTesting(key_recovered_open);
     fail_closed_engine.DeleteKeyForTesting(key_recovered_closed);
 
-    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::RESERVED_VALUE);
-    EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open), std::optional<std::string>("reserved"));
+    std::string token_open;
+    EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant, token_open), ReserveResult::RESERVED_VALUE);
+    EXPECT_TRUE(IsValidFencingToken(token_open));
+    EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open),
+              std::optional<std::string>("reserved:" + token_open));
     EXPECT_EQ(fail_open_engine.Reserve(key_recovered_open, tenant), ReserveResult::DUPLICATE_VALUE);
     fail_open_engine.Confirm(key_recovered_open);
     EXPECT_EQ(fail_open_engine.GetValueForTesting(key_recovered_open), std::optional<std::string>("done"));
 
-    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::RESERVED_VALUE);
-    EXPECT_EQ(fail_closed_engine.GetValueForTesting(key_recovered_closed), std::optional<std::string>("reserved"));
+    std::string token_closed;
+    EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant, token_closed), ReserveResult::RESERVED_VALUE);
+    EXPECT_TRUE(IsValidFencingToken(token_closed));
+    EXPECT_EQ(fail_closed_engine.GetValueForTesting(key_recovered_closed),
+              std::optional<std::string>("reserved:" + token_closed));
     EXPECT_EQ(fail_closed_engine.Reserve(key_recovered_closed, tenant), ReserveResult::DUPLICATE_VALUE);
 
     fail_open_engine.DeleteKeyForTesting(key_normal);

@@ -49,6 +49,21 @@ bool PingContext(redisContext* ctx) {
     return pong;
 }
 
+std::string GenerateInstanceNonceHex() {
+    std::random_device rd;
+    std::seed_seq seed{rd(), rd(), rd(), rd()};
+    std::mt19937_64 rng(seed);
+    uint64_t value = rng();
+
+    static constexpr char kHexLut[] = "0123456789abcdef";
+    std::string hex(16, '0');
+    for (int i = 15; i >= 0; --i) {
+        hex[static_cast<size_t>(i)] = kHexLut[value & 0x0F];
+        value >>= 4;
+    }
+    return hex;
+}
+
 } // namespace
 
 ScopedRedisSlot::ScopedRedisSlot(RedisConnectionPool& pool, int max_attempts) noexcept
@@ -324,7 +339,19 @@ IdempotencyEngine::IdempotencyEngine(std::chrono::seconds reserve_ttl,
     : redis_pool_(redis_host, redis_port, reconnect_cfg, /*report_fallback_metric=*/true),
       reserve_ttl_(reserve_ttl),
       fallback_policy_(fallback_policy),
-      lru_capacity_(lru_capacity) {}
+      lru_capacity_(lru_capacity),
+      instance_nonce_hex_(GenerateInstanceNonceHex()) {}
+
+std::string IdempotencyEngine::GenerateDedupToken() {
+    const uint64_t seq = token_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string seq_str = std::to_string(seq);
+    std::string token;
+    token.reserve(instance_nonce_hex_.size() + 1 + seq_str.size());
+    token.append(instance_nonce_hex_);
+    token.push_back('-');
+    token.append(seq_str);
+    return token;
+}
 
 std::string IdempotencyEngine::ComputeSha256(const std::string& input) const {
     thread_local std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter> tl_ctx{EVP_MD_CTX_new()};
@@ -379,7 +406,8 @@ std::string IdempotencyEngine::BuildDedupKey(const NotificationPayload& payload)
 }
 
 bool IdempotencyEngine::TryReserveLocalLru(const std::string& composite_key,
-                                           std::chrono::seconds entry_ttl) {
+                                           std::chrono::seconds entry_ttl,
+                                           const std::string& value) {
     if (lru_capacity_ == 0) [[unlikely]] {
         return false;
     }
@@ -403,7 +431,7 @@ bool IdempotencyEngine::TryReserveLocalLru(const std::string& composite_key,
         lru_list_.pop_back();
     }
 
-    lru_list_.push_front(LruEntry{composite_key, LruState::RESERVED_VALUE, now + entry_ttl});
+    lru_list_.push_front(LruEntry{composite_key, LruState::RESERVED_VALUE, now + entry_ttl, value});
     lru_map_[composite_key] = lru_list_.begin();
     return true;
 }
@@ -444,20 +472,34 @@ void IdempotencyEngine::EraseLocalLru(const std::string& composite_key) {
 }
 
 ReserveResult IdempotencyEngine::HandleRedisUnavailable(const std::string& dedup_key,
-                                                        const std::string& tenant_id) {
+                                                        const std::string& tenant_id,
+                                                        const std::string& token,
+                                                        std::string& out_token) {
     MetricsEngine::Instance().IncrementIngestionCount(tenant_id, 503);
     MetricsEngine::Instance().SetRedisFallbackActive(true);
     if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
-        return TryReserveLocalLru(dedup_key, reserve_ttl_)
-                   ? ReserveResult::RESERVED_VALUE
-                   : ReserveResult::DUPLICATE_VALUE;
+        const std::string reserved_value = "reserved:" + token;
+        if (TryReserveLocalLru(dedup_key, reserve_ttl_, reserved_value)) {
+            out_token = token;
+            return ReserveResult::RESERVED_VALUE;
+        }
+        return ReserveResult::DUPLICATE_VALUE;
     }
     return ReserveResult::UNAVAILABLE;
 }
 
 ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
                                          const std::string& tenant_id) {
+    std::string ignored_token;
+    return Reserve(dedup_key, tenant_id, ignored_token);
+}
+
+ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
+                                         const std::string& tenant_id,
+                                         std::string& out_token) {
+    out_token.clear();
     const long long ttl_seconds = static_cast<long long>(reserve_ttl_.count());
+    std::string token = GenerateDedupToken();
 
     if (has_test_hook_.load(std::memory_order_acquire)) {
         RedisSetNxExHook hook_copy;
@@ -470,25 +512,38 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
             std::optional<bool> hook_res = hook_copy(dedup_key, ttl_seconds);
             if (hook_res.has_value()) [[likely]] {
                 MetricsEngine::Instance().SetRedisFallbackActive(false);
-                return *hook_res ? ReserveResult::RESERVED_VALUE : ReserveResult::DUPLICATE_VALUE;
+                if (*hook_res) {
+                    out_token = std::move(token);
+                    return ReserveResult::RESERVED_VALUE;
+                }
+                return ReserveResult::DUPLICATE_VALUE;
             }
-            return HandleRedisUnavailable(dedup_key, tenant_id);
+            return HandleRedisUnavailable(dedup_key, tenant_id, token, out_token);
         }
     }
 
     if (!redis_pool_.IsHealthy()) [[unlikely]] {
-        return HandleRedisUnavailable(dedup_key, tenant_id);
+        return HandleRedisUnavailable(dedup_key, tenant_id, token, out_token);
     }
 
     ScopedRedisSlot scoped_conn(redis_pool_);
     redisContext* ctx = scoped_conn.Context();
     if (ctx == nullptr) [[unlikely]] {
-        return HandleRedisUnavailable(dedup_key, tenant_id);
+        return HandleRedisUnavailable(dedup_key, tenant_id, token, out_token);
     }
 
+    const std::string reserved_value = "reserved:" + token;
+    const std::string ttl_str = std::to_string(ttl_seconds);
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
-    redisReply* reply = static_cast<redisReply*>(redisCommand(
-        ctx, "SET %s reserved NX EX %lld", dedup_key.c_str(), ttl_seconds));
+    std::array<const char*, 6> argv = {
+        "SET", dedup_key.c_str(), reserved_value.c_str(), "NX", "EX", ttl_str.c_str()
+    };
+
+    const std::array<size_t, 6> argvlen = {
+        3, dedup_key.size(), reserved_value.size(), 2, 2, ttl_str.size()
+    };
+    redisReply* reply = static_cast<redisReply*>(
+        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
 
     if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) [[unlikely]] {
         SafeLogger::Instance().LogLine("[REDIS KERNEL] Command error during Reserve; resetting slot.");
@@ -496,7 +551,7 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
             freeReplyObject(reply);
         }
         scoped_conn.InvalidateAndRelease();
-        return HandleRedisUnavailable(dedup_key, tenant_id);
+        return HandleRedisUnavailable(dedup_key, tenant_id, token, out_token);
     }
 
     bool reserved = false;
@@ -505,7 +560,11 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
         reserved = true;
     }
     freeReplyObject(reply);
-    return reserved ? ReserveResult::RESERVED_VALUE : ReserveResult::DUPLICATE_VALUE;
+    if (reserved) {
+        out_token = std::move(token);
+        return ReserveResult::RESERVED_VALUE;
+    }
+    return ReserveResult::DUPLICATE_VALUE;
 }
 
 void IdempotencyEngine::Release(const std::string& dedup_key) {
@@ -624,8 +683,10 @@ bool IdempotencyEngine::ReleaseIfReserved(const std::string& dedup_key) {
     }
 
     static constexpr char kReleaseLua[] =
-        "if redis.call('GET', KEYS[1]) == 'reserved' then "
+        "local v = redis.call('GET', KEYS[1]) "
+        "if v == 'reserved' or (type(v) == 'string' and string.sub(v, 1, 9) == 'reserved:') then "
         "return redis.call('DEL', KEYS[1]) else return 0 end";
+
 
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     std::array<const char*, 4> argv = {

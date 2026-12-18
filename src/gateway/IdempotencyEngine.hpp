@@ -146,10 +146,13 @@ public:
     };
 
     // Lifecycle:
-    //   Reserve: SET <key> reserved NX EX <reserve_ttl>
+    //   Reserve: SET <key> reserved:<token> NX EX <reserve_ttl>
     //   Release: DEL <key>
     //   Confirm: SET <key> done EX <confirm_ttl> (24h default, no NX)
     ReserveResult Reserve(const std::string& dedup_key, const std::string& tenant_id);
+    ReserveResult Reserve(const std::string& dedup_key,
+                          const std::string& tenant_id,
+                          std::string& out_token);
     void Release(const std::string& dedup_key);
     bool ReleaseIfReserved(const std::string& dedup_key);
     bool Confirm(const std::string& dedup_key,
@@ -190,18 +193,27 @@ private:
         std::string key;
         LruState state{LruState::RESERVED_VALUE};
         std::chrono::steady_clock::time_point expires_at;
+        std::string value{};
     };
 
-    bool TryReserveLocalLru(const std::string& composite_key, std::chrono::seconds entry_ttl);
+    std::string GenerateDedupToken();
+    bool TryReserveLocalLru(const std::string& composite_key,
+                            std::chrono::seconds entry_ttl,
+                            const std::string& value);
     void ConfirmLocalLru(const std::string& composite_key, std::chrono::seconds confirm_ttl);
     void EraseLocalLru(const std::string& composite_key);
-    ReserveResult HandleRedisUnavailable(const std::string& dedup_key, const std::string& tenant_id);
+    ReserveResult HandleRedisUnavailable(const std::string& dedup_key,
+                                         const std::string& tenant_id,
+                                         const std::string& token,
+                                         std::string& out_token);
 
     RedisConnectionPool redis_pool_;
     mutable std::mutex lru_mutex_;
     std::chrono::seconds reserve_ttl_;
     RedisFallbackPolicy fallback_policy_;
     size_t lru_capacity_;
+    std::string instance_nonce_hex_;
+    std::atomic<uint64_t> token_seq_{0};
 
     std::list<LruEntry> lru_list_;
     std::unordered_map<std::string, std::list<LruEntry>::iterator> lru_map_;
