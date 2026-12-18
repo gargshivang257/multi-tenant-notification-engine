@@ -787,6 +787,7 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
 
     const std::string confirm_seconds =
         std::to_string(std::max<long long>(1, confirm_ttl.count()));
+    const bool was_tracked = lease_table_.RemoveIfMatches(dedup_key, expected_value);
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     std::array<const char*, 6> argv = {
         "EVAL",
@@ -814,6 +815,9 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
         if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
             ConfirmLocalLruIfOwner(dedup_key, expected_value, confirm_ttl);
         }
+        if (was_tracked) {
+            lease_table_.Add(dedup_key, expected_value);
+        }
         return ConfirmResult::UNAVAILABLE;
     }
 
@@ -828,9 +832,6 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
         }
     }
     freeReplyObject(reply);
-    if (result != ConfirmResult::UNAVAILABLE) {
-        lease_table_.RemoveIfMatches(dedup_key, expected_value);
-    }
     return result;
 }
 
@@ -890,6 +891,8 @@ bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
     static constexpr char kReleaseIfOwnerLua[] =
         "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
 
+    lease_table_.RemoveIfMatches(dedup_key, expected_value);
+
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     std::array<const char*, 5> argv = {
         "EVAL",
@@ -917,7 +920,6 @@ bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
 
     const bool deleted = (reply->type == REDIS_REPLY_INTEGER && reply->integer == 1);
     freeReplyObject(reply);
-    lease_table_.RemoveIfMatches(dedup_key, expected_value);
     return deleted;
 }
 
