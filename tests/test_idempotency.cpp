@@ -62,6 +62,56 @@ private:
     std::vector<std::string> delivered_ids_;
 };
 
+class GateControlledProvider : public NotificationProvider {
+public:
+    std::string Name() const override { return "gate_controlled_provider"; }
+
+    bool Send(const NotificationPayload& payload) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            seen_tokens_.push_back(payload.dedup_token);
+            in_send_ = true;
+        }
+        cv_.notify_all();
+
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this]() { return allow_finish_; });
+        ++delivered_;
+        return true;
+    }
+
+    bool WaitUntilEnteredSend(std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, timeout, [this]() { return in_send_; });
+    }
+
+    void ReleaseSend() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            allow_finish_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    size_t DeliveredCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return delivered_;
+    }
+
+    std::vector<std::string> SeenTokens() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return seen_tokens_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    bool in_send_{false};
+    bool allow_finish_{false};
+    size_t delivered_{0};
+    std::vector<std::string> seen_tokens_;
+};
+
 class ScopedLogSuppressor {
 public:
     ScopedLogSuppressor() : prev_(SafeLogger::Instance().IsEnabled()) {
@@ -634,6 +684,194 @@ TEST_F(IdempotencyTest, RealRedis_ReleaseIfOwnerDeletesOnlyWhenTokenMatches) {
 
     engine.DeleteKeyForTesting(key1);
     engine.DeleteKeyForTesting(key2);
+}
+
+TEST_F(IdempotencyTest, WorkerPoolConfirmTerminalSkipsOnTerminalWhenRedisUnavailable) {
+    ScopedLogSuppressor suppress;
+    IdempotencyEngine engine(
+        std::chrono::seconds(30), "127.0.0.1", 6399, RedisFallbackPolicy::FailOpenLRU, 16);
+    ASSERT_FALSE(engine.IsRedisHealthy());
+
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(30);
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.max_attempt_timeout = std::chrono::seconds(10);
+    cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    ShardedRateLimiter limiter(1000.0, 1.0);
+    auto provider = std::make_shared<RecordingProvider>();
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.idempotency_engine = &engine;
+    wp_cfg.confirm_ttl = cfg.confirm_ttl;
+    WorkerPool pool(1, provider, wp_cfg);
+    pool.Start();
+
+    NotificationGateway gateway(cfg, engine, limiter, pool);
+
+    std::atomic<int> on_terminal_calls{0};
+    NotificationPayload payload{
+        "msg-unavail-1", "tenant-unavail", "+15550091", "SMS", "Offline body", 0,
+        std::chrono::steady_clock::now(), "unavail-key-1", "tpl"
+    };
+    payload.on_terminal = [&](bool) {
+        on_terminal_calls.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    ASSERT_EQ(gateway.Submit(payload, true), SubmitStatus::ACCEPTED);
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    EXPECT_EQ(provider->DeliveredCount(), 1u);
+    EXPECT_EQ(on_terminal_calls.load(), 0);
+    EXPECT_EQ(MetricsEngine::Instance().GetIdempotencyOwnershipLostCount(), 0u);
+}
+
+TEST_F(IdempotencyTest, RealRedis_GatewayOwnershipLostIncrementsMetricAndStillRunsOnTerminal) {
+    ScopedLogSuppressor suppress;
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(30);
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.max_attempt_timeout = std::chrono::seconds(10);
+    cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    IdempotencyEngine engine_a(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine_a.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    IdempotencyEngine engine_b(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine_b.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    RedisConnectionPool admin_pool("127.0.0.1", 6379);
+    ASSERT_TRUE(admin_pool.HasAnyConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-gw-lost-" + tag;
+    NotificationPayload payload{
+        "msg-gw-lost-1", tenant, "+15550092", "SMS", "Stale worker test", 0,
+        std::chrono::steady_clock::now(), "gw-lost-key-" + tag, "tpl"
+    };
+    const std::string dedup_key = engine_a.BuildDedupKey(payload);
+    engine_a.DeleteKeyForTesting(dedup_key);
+
+    std::atomic<int> on_terminal_calls{0};
+    std::atomic<bool> on_terminal_flag{false};
+    payload.on_terminal = [&](bool terminal_reached) {
+        on_terminal_flag.store(terminal_reached, std::memory_order_release);
+        on_terminal_calls.fetch_add(1, std::memory_order_acq_rel);
+    };
+
+    ShardedRateLimiter limiter(1000.0, 1.0);
+    auto provider = std::make_shared<GateControlledProvider>();
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.idempotency_engine = &engine_a;
+    wp_cfg.confirm_ttl = cfg.confirm_ttl;
+    WorkerPool pool(1, provider, wp_cfg);
+    pool.Start();
+
+    NotificationGateway gateway(cfg, engine_a, limiter, pool);
+    ASSERT_EQ(gateway.Submit(payload, true), SubmitStatus::ACCEPTED);
+
+    ASSERT_TRUE(provider->WaitUntilEnteredSend());
+    const auto seen_tokens = provider->SeenTokens();
+    ASSERT_EQ(seen_tokens.size(), 1u);
+    EXPECT_TRUE(IsValidFencingToken(seen_tokens[0]));
+
+    // Simulate reservation TTL expiry and another instance taking ownership before worker completes
+    ASSERT_TRUE(PexpireRedisKey(admin_pool, dedup_key, 1));
+    ASSERT_TRUE(WaitForRedisKeyMissing(engine_a, dedup_key));
+
+    std::string token_b;
+    ASSERT_EQ(engine_b.Reserve(dedup_key, tenant, token_b), ReserveResult::RESERVED_VALUE);
+    EXPECT_NE(token_b, seen_tokens[0]);
+
+    // Unblock worker so delivery completes and ConfirmIfOwner runs
+    provider->ReleaseSend();
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    EXPECT_EQ(provider->DeliveredCount(), 1u);
+    EXPECT_EQ(on_terminal_calls.load(), 1);
+    EXPECT_TRUE(on_terminal_flag.load());
+    EXPECT_EQ(MetricsEngine::Instance().GetIdempotencyOwnershipLostCount(), 1u);
+    EXPECT_NE(MetricsEngine::Instance().GeneratePrometheusFormat().find(
+                  "notification_idempotency_ownership_lost_total 1"),
+              std::string::npos);
+
+    // Owner B's reservation must remain untouched
+    EXPECT_EQ(engine_b.GetValueForTesting(dedup_key),
+              std::optional<std::string>("reserved:" + token_b));
+
+    engine_b.DeleteKeyForTesting(dedup_key);
+}
+
+TEST_F(IdempotencyTest, RealRedis_GatewayBackpressureUsesReleaseIfOwnerAndPreservesNewOwner) {
+    ScopedLogSuppressor suppress;
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(30);
+    cfg.max_message_age = std::chrono::seconds(10);
+    cfg.max_attempt_timeout = std::chrono::seconds(10);
+    cfg.confirm_ttl = std::chrono::seconds(86400);
+
+    IdempotencyEngine engine_a(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine_a.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    IdempotencyEngine engine_b(cfg.reserve_ttl, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine_b.HasRedisConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    RedisConnectionPool admin_pool("127.0.0.1", 6379);
+    ASSERT_TRUE(admin_pool.HasAnyConnection()) << "Real Redis at 127.0.0.1:6379 is required";
+
+    const std::string tag = UniqueTestTag();
+    const std::string tenant = "tenant-bp-owner-" + tag;
+    NotificationPayload filler1{
+        "msg-bp-f1", tenant, "+15550093", "SMS", "fill-1", 0,
+        std::chrono::steady_clock::now(), "bp-f1-" + tag, "tpl"
+    };
+    NotificationPayload filler2{
+        "msg-bp-f2", tenant, "+15550094", "SMS", "fill-2", 0,
+        std::chrono::steady_clock::now(), "bp-f2-" + tag, "tpl"
+    };
+    NotificationPayload target{
+        "msg-bp-target", tenant, "+15550095", "SMS", "target", 0,
+        std::chrono::steady_clock::now(), "bp-target-" + tag, "tpl"
+    };
+
+    const std::string f1_key = engine_a.BuildDedupKey(filler1);
+    const std::string f2_key = engine_a.BuildDedupKey(filler2);
+    const std::string target_key = engine_a.BuildDedupKey(target);
+    engine_a.DeleteKeyForTesting(f1_key);
+    engine_a.DeleteKeyForTesting(f2_key);
+    engine_a.DeleteKeyForTesting(target_key);
+
+    ShardedRateLimiter limiter(1000.0, 1.0);
+    auto provider = std::make_shared<RecordingProvider>();
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.deque_capacity = 2;
+    wp_cfg.idempotency_engine = &engine_a;
+    wp_cfg.confirm_ttl = cfg.confirm_ttl;
+    WorkerPool pool(1, provider, wp_cfg);
+
+    NotificationGateway gateway(cfg, engine_a, limiter, pool);
+    ASSERT_EQ(gateway.Submit(filler1, true), SubmitStatus::ACCEPTED);
+
+    std::string token_b;
+    gateway.SetAfterReserveHookForTesting([&]() {
+        ASSERT_TRUE(PexpireRedisKey(admin_pool, target_key, 1));
+        ASSERT_TRUE(WaitForRedisKeyMissing(engine_a, target_key));
+        ASSERT_EQ(engine_b.Reserve(target_key, tenant, token_b), ReserveResult::RESERVED_VALUE);
+        ASSERT_TRUE(pool.EnqueuePayload(filler2, true));
+    });
+
+    EXPECT_EQ(gateway.Submit(target, true), SubmitStatus::BACKPRESSURE_DROPPED);
+    gateway.SetAfterReserveHookForTesting(nullptr);
+
+    // Gateway's ReleaseIfOwner must NOT delete engine_b's newer reservation
+    EXPECT_EQ(engine_b.GetValueForTesting(target_key),
+              std::optional<std::string>("reserved:" + token_b));
+
+    pool.Start();
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    engine_a.DeleteKeyForTesting(f1_key);
+    engine_a.DeleteKeyForTesting(f2_key);
+    engine_b.DeleteKeyForTesting(target_key);
 }
 
 TEST_F(IdempotencyTest, RealRedis_SameOtpDifferentRecipientsDeliveredToBoth) {

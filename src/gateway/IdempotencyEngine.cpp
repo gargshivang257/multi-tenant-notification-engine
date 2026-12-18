@@ -909,35 +909,6 @@ bool IdempotencyEngine::TryInsert(const std::string& key, const std::string& ten
     return Reserve(composite_key, tenant_id) == ReserveResult::RESERVED_VALUE;
 }
 
-std::optional<std::string> IdempotencyEngine::GetCachedResponse(const std::string& key) {
-    (void)key;
-    return std::nullopt;
-}
-
-void IdempotencyEngine::UpdateStatus(const std::string& key, const std::string& response_body) {
-    if (!redis_pool_.IsHealthy()) [[unlikely]] {
-        return;
-    }
-
-    ScopedRedisSlot scoped_conn(redis_pool_);
-    redisContext* ctx = scoped_conn.Context();
-    if (ctx == nullptr) [[unlikely]] {
-        return;
-    }
-
-    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
-    redisReply* reply = static_cast<redisReply*>(
-        redisCommand(ctx, "SET %s %s KEEPTTL", key.c_str(), response_body.c_str()));
-    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) {
-        if (reply != nullptr) {
-            freeReplyObject(reply);
-        }
-        scoped_conn.InvalidateAndRelease();
-        return;
-    }
-    freeReplyObject(reply);
-}
-
 size_t IdempotencyEngine::LocalCacheSize() const {
     std::lock_guard<std::mutex> lock(lru_mutex_);
     return lru_map_.size();

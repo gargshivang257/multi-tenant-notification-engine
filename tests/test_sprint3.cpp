@@ -451,7 +451,8 @@ TEST_F(Sprint3Test, GracefulShutdownDeadLettersFutureDelayedItemsAndConfirmsDedu
     payload.enqueued_at = std::chrono::steady_clock::now();
 
     idempotency.DeleteKeyForTesting(payload.dedup_key);
-    ASSERT_EQ(idempotency.Reserve(payload.dedup_key, payload.tenant_id), ReserveResult::RESERVED_VALUE);
+    ASSERT_EQ(idempotency.Reserve(payload.dedup_key, payload.tenant_id, payload.dedup_token),
+              ReserveResult::RESERVED_VALUE);
 
     {
         WorkerPool pool(2, provider, cfg);

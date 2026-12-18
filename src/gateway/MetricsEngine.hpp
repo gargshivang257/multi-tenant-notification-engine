@@ -206,6 +206,14 @@ public:
         return redis_down_total_.load(std::memory_order_relaxed);
     }
 
+    void IncrementIdempotencyOwnershipLost() noexcept {
+        idempotency_ownership_lost_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    uint64_t GetIdempotencyOwnershipLostCount() const noexcept {
+        return idempotency_ownership_lost_total_.load(std::memory_order_relaxed);
+    }
+
     void SetRedisFallbackActive(bool active) noexcept {
         redis_fallback_active_.store(active ? 1 : 0, std::memory_order_relaxed);
     }
@@ -258,6 +266,7 @@ public:
             bucket.store(0, std::memory_order_relaxed);
         }
         redis_down_total_.store(0, std::memory_order_relaxed);
+        idempotency_ownership_lost_total_.store(0, std::memory_order_relaxed);
         redis_fallback_active_.store(0, std::memory_order_relaxed);
     }
 
@@ -265,6 +274,8 @@ public:
         std::cout << "\n=== PRODUCTION METRICS MATRIX SYSTEM REPORT ===\n";
         std::cout << "queue_depth: " << queue_depth_.load() << "\n";
         std::cout << "notification_idempotency_redis_down_total: " << redis_down_total_.load() << "\n";
+        std::cout << "notification_idempotency_ownership_lost_total: "
+                  << idempotency_ownership_lost_total_.load() << "\n";
         std::cout << "redis_fallback_active: " << redis_fallback_active_.load() << "\n";
 
         {
@@ -313,6 +324,11 @@ public:
         ss << "# HELP notification_idempotency_redis_down_total Total requests rejected or fallen back due to Redis unavailability.\n"
            << "# TYPE notification_idempotency_redis_down_total counter\n"
            << "notification_idempotency_redis_down_total " << redis_down_total_.load(std::memory_order_relaxed) << "\n\n";
+
+        ss << "# HELP notification_idempotency_ownership_lost_total Total idempotency confirmations where reservation ownership was lost after TTL expiry.\n"
+           << "# TYPE notification_idempotency_ownership_lost_total counter\n"
+           << "notification_idempotency_ownership_lost_total "
+           << idempotency_ownership_lost_total_.load(std::memory_order_relaxed) << "\n\n";
 
         ss << "# HELP redis_fallback_active Whether Redis idempotency is currently degraded/in fallback mode (1=active, 0=healthy).\n"
            << "# TYPE redis_fallback_active gauge\n"
@@ -408,6 +424,7 @@ private:
     std::atomic<uint64_t> latency_sample_count_{0};
     std::array<std::atomic<uint64_t>, LATENCY_BUCKET_BOUNDS.size() + 1> latency_buckets_{};
     std::atomic<uint64_t> redis_down_total_{0};
+    std::atomic<uint64_t> idempotency_ownership_lost_total_{0};
     std::atomic<int> redis_fallback_active_{0};
 };
 

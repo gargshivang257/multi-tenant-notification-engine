@@ -544,6 +544,7 @@ RedisStreamConsumer::EntryOutcome RedisStreamConsumer::ProcessEntry(StreamEntry&
                 if (state == IdempotencyEngine::DedupState::RESERVED &&
                     entry.allow_release_reserved) {
                     entry.allow_release_reserved = false;
+                    // TODO(item 2): replace with lease-based reclaim
                     idempotency_.ReleaseIfReserved(dedup_key);
                     continue;
                 }

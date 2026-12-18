@@ -160,6 +160,8 @@ public:
     ReserveResult Reserve(const std::string& dedup_key,
                           const std::string& tenant_id,
                           std::string& out_token);
+    // Legacy unconditional compatibility helpers (unused by production src/;
+    // prefer ReleaseIfOwner / ConfirmIfOwner).
     void Release(const std::string& dedup_key);
     bool ReleaseIfReserved(const std::string& dedup_key);
     bool ReleaseIfOwner(const std::string& dedup_key, const std::string& expected_token);
@@ -172,9 +174,6 @@ public:
 
     // Compatibility helper delegating to Reserve(<tenant>:<key>, tenant_id).
     bool TryInsert(const std::string& key, const std::string& tenant_id);
-
-    std::optional<std::string> GetCachedResponse(const std::string& key);
-    void UpdateStatus(const std::string& key, const std::string& response_body);
 
     size_t LocalCacheSize() const;
     bool HasRedisConnection() const noexcept { return redis_pool_.HasAnyConnection(); }
