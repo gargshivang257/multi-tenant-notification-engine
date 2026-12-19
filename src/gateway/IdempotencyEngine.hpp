@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include "gateway/LeaseTable.hpp"
 #include <hiredis/hiredis.h>
 
 enum class RedisFallbackPolicy {
@@ -121,6 +122,13 @@ private:
     int slot_{-1};
 };
 
+struct LeaseConfig {
+    // < 0ms => auto (reserve_ttl / 3); 0ms => disabled (test hook).
+    std::chrono::milliseconds heartbeat{-1};
+    std::chrono::milliseconds max_hold{std::chrono::seconds(300)};
+    size_t batch_limit{100};
+};
+
 class IdempotencyEngine {
 public:
     static constexpr size_t DEFAULT_LRU_CAPACITY = 100000;
@@ -132,8 +140,9 @@ public:
                                int redis_port = 6379,
                                RedisFallbackPolicy fallback_policy = RedisFallbackPolicy::FailClosed,
                                size_t lru_capacity = DEFAULT_LRU_CAPACITY,
-                               RedisReconnectConfig reconnect_cfg = {});
-    ~IdempotencyEngine() = default;
+                               RedisReconnectConfig reconnect_cfg = {},
+                               LeaseConfig lease_cfg = {});
+    ~IdempotencyEngine();
 
     IdempotencyEngine(const IdempotencyEngine&) = delete;
     IdempotencyEngine& operator=(const IdempotencyEngine&) = delete;
@@ -170,7 +179,6 @@ public:
                                  std::chrono::seconds confirm_ttl = DEFAULT_CONFIRM_TTL);
 
     // Used by RedisStreamConsumer PEL reclaim when breaking an expired/orphaned reservation.
-    bool ReleaseIfReserved(const std::string& dedup_key);
 
     DedupState GetDedupState(const std::string& dedup_key);
 
@@ -243,7 +251,30 @@ private:
     std::unordered_map<std::string, std::list<LruEntry>::iterator> lru_map_;
     std::atomic<bool> has_test_hook_{false};
     RedisSetNxExHook redis_test_hook_;
+public:
+    size_t RenewLeasesOnce(size_t batch_limit = 100);
+    std::chrono::milliseconds LeaseMaxHold() const noexcept { return lease_max_hold_; }
+    size_t LeaseTableSize() const { return lease_table_.Size(); }
+    uint64_t LeaseRenewalsCount() const { return lease_renewals_count_.load(std::memory_order_relaxed); }
+    uint64_t LeaseLostCount() const { return lease_lost_count_.load(std::memory_order_relaxed); }
+    void TrackLeaseForTesting(const std::string& dedup_key, const std::string& token) {
+        lease_table_.Add(dedup_key, "reserved:" + token);
+    }
+
+private:
     std::atomic<uint64_t> redis_command_count_{0};
+    LeaseTable lease_table_;
+    std::atomic<uint64_t> lease_renewals_count_{0};
+    std::atomic<uint64_t> lease_lost_count_{0};
+
+    void LeaseKeeperLoop();
+    std::chrono::milliseconds lease_heartbeat_{0};
+    std::chrono::milliseconds lease_max_hold_{0};
+    size_t lease_batch_limit_{100};
+    std::mutex lease_cv_mutex_;
+    std::condition_variable lease_cv_;
+    bool lease_stop_{false};
+    std::thread lease_keeper_thread_;
 };
 
 #endif

@@ -26,11 +26,6 @@ inline void ValidateGatewayConfig(const GatewayConfig& cfg) {
         throw std::invalid_argument(
             "Invalid GatewayConfig: TTL and timeout durations must be positive/non-negative");
     }
-    if (cfg.reserve_ttl <= cfg.max_message_age + cfg.max_attempt_timeout) {
-        throw std::invalid_argument(
-            "Invalid GatewayConfig: reserve_ttl must be strictly greater than "
-            "max_message_age + max_attempt_timeout");
-    }
 }
 
 enum class SubmitStatus {

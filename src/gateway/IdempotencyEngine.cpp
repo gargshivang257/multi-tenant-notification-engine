@@ -346,12 +346,53 @@ IdempotencyEngine::IdempotencyEngine(std::chrono::seconds reserve_ttl,
                                      int redis_port,
                                      RedisFallbackPolicy fallback_policy,
                                      size_t lru_capacity,
-                                     RedisReconnectConfig reconnect_cfg)
+                                     RedisReconnectConfig reconnect_cfg,
+                                     LeaseConfig lease_cfg)
     : redis_pool_(redis_host, redis_port, reconnect_cfg, /*report_fallback_metric=*/true),
       reserve_ttl_(reserve_ttl),
       fallback_policy_(fallback_policy),
       lru_capacity_(lru_capacity),
-      instance_nonce_hex_(GenerateInstanceNonceHex()) {}
+      instance_nonce_hex_(GenerateInstanceNonceHex()),
+      lease_max_hold_(lease_cfg.max_hold),
+      lease_batch_limit_(lease_cfg.batch_limit == 0 ? 100 : lease_cfg.batch_limit) {
+    if (lease_cfg.heartbeat.count() < 0) {
+        const auto ttl_ms = std::chrono::duration_cast<std::chrono::milliseconds>(reserve_ttl_);
+        lease_heartbeat_ = std::max(std::chrono::milliseconds(1), ttl_ms / 3);
+    } else {
+        lease_heartbeat_ = lease_cfg.heartbeat;
+    }
+
+    if (lease_heartbeat_.count() > 0) {
+        lease_keeper_thread_ = std::thread(&IdempotencyEngine::LeaseKeeperLoop, this);
+    }
+}
+
+IdempotencyEngine::~IdempotencyEngine() {
+    if (lease_keeper_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(lease_cv_mutex_);
+            lease_stop_ = true;
+        }
+        lease_cv_.notify_all();
+        lease_keeper_thread_.join();
+    }
+}
+
+void IdempotencyEngine::LeaseKeeperLoop() {
+    std::unique_lock<std::mutex> lock(lease_cv_mutex_);
+    while (!lease_stop_) {
+        lease_cv_.wait_for(lock, lease_heartbeat_, [this] { return lease_stop_; });
+        if (lease_stop_) {
+            break;
+        }
+        lock.unlock();
+        if (lease_max_hold_.count() > 0) {
+            lease_table_.ReapExpired(LeaseTable::Clock::now(), lease_max_hold_);
+        }
+        RenewLeasesOnce(lease_batch_limit_);
+        lock.lock();
+    }
+}
 
 std::string IdempotencyEngine::GenerateDedupToken() {
     const uint64_t seq = token_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -638,6 +679,7 @@ ReserveResult IdempotencyEngine::Reserve(const std::string& dedup_key,
     }
     freeReplyObject(reply);
     if (reserved) {
+        lease_table_.Add(dedup_key, reserved_value);
         out_token = std::move(token);
         return ReserveResult::RESERVED_VALUE;
     }
@@ -719,6 +761,9 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
                                                 std::chrono::seconds confirm_ttl) {
     const std::string expected_value =
         expected_token.empty() ? std::string{} : MakeReservedValue(expected_token);
+    if (!expected_value.empty()) {
+        lease_table_.RemoveIfMatches(dedup_key, expected_value);
+    }
 
     if (!redis_pool_.IsHealthy()) {
         if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
@@ -822,44 +867,6 @@ IdempotencyEngine::DedupState IdempotencyEngine::GetDedupState(const std::string
     return state;
 }
 
-bool IdempotencyEngine::ReleaseIfReserved(const std::string& dedup_key) {
-    EraseLocalLru(dedup_key);
-    if (!redis_pool_.IsHealthy()) {
-        return false;
-    }
-
-    ScopedRedisSlot scoped_conn(redis_pool_);
-    redisContext* ctx = scoped_conn.Context();
-    if (ctx == nullptr) {
-        return false;
-    }
-
-    static constexpr char kReleaseLua[] =
-        "local v = redis.call('GET', KEYS[1]) "
-        "if v == 'reserved' or (type(v) == 'string' and string.find(v, 'reserved:', 1, true) == 1) then "
-        "return redis.call('DEL', KEYS[1]) else return 0 end";
-
-    redis_command_count_.fetch_add(1, std::memory_order_relaxed);
-    std::array<const char*, 4> argv = {
-        "EVAL", kReleaseLua, "1", dedup_key.c_str()
-    };
-    const std::array<size_t, 4> argvlen = {
-        4, sizeof(kReleaseLua) - 1, 1, dedup_key.size()
-    };
-    redisReply* reply = static_cast<redisReply*>(
-        redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
-    if (reply == nullptr || reply->type == REDIS_REPLY_ERROR || ctx->err != 0) {
-        if (reply != nullptr) {
-            freeReplyObject(reply);
-        }
-        scoped_conn.InvalidateAndRelease();
-        return false;
-    }
-
-    const bool deleted = (reply->type == REDIS_REPLY_INTEGER && reply->integer == 1);
-    freeReplyObject(reply);
-    return deleted;
-}
 
 bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
                                        const std::string& expected_token) {
@@ -867,6 +874,7 @@ bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
         return false;
     }
     const std::string expected_value = MakeReservedValue(expected_token);
+    lease_table_.RemoveIfMatches(dedup_key, expected_value);
     if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
         EraseLocalLruIfValueMatches(dedup_key, expected_value);
     }
@@ -984,4 +992,103 @@ void IdempotencyEngine::SetRedisHookForTesting(RedisSetNxExHook hook) {
     std::lock_guard<std::mutex> lock(lru_mutex_);
     redis_test_hook_ = std::move(hook);
     has_test_hook_.store(static_cast<bool>(redis_test_hook_), std::memory_order_release);
+}
+
+size_t IdempotencyEngine::RenewLeasesOnce(size_t batch_limit) {
+    if (batch_limit == 0) {
+        batch_limit = 1;
+    }
+
+    const auto snapshot = lease_table_.Snapshot();
+    if (snapshot.empty()) {
+        return 0;
+    }
+
+    static constexpr char kBatchRenewLua[] =
+        "local out = {}\n"
+        "for i = 1, #KEYS do\n"
+        "  if redis.call('GET', KEYS[i]) == ARGV[i+1] then\n"
+        "    redis.call('PEXPIRE', KEYS[i], ARGV[1]); out[i] = 1\n"
+        "  else out[i] = 0 end\n"
+        "end\n"
+        "return out";
+
+    const long long ttl_ms = std::max<long long>(
+        1, std::chrono::duration_cast<std::chrono::milliseconds>(reserve_ttl_).count());
+    const std::string ttl_ms_str = std::to_string(ttl_ms);
+
+    size_t total_renewed = 0;
+
+    for (size_t offset = 0; offset < snapshot.size(); offset += batch_limit) {
+        const size_t end = std::min(offset + batch_limit, snapshot.size());
+        const size_t batch_size = end - offset;
+
+        ScopedRedisSlot scoped_conn(redis_pool_);
+        redisContext* ctx = scoped_conn.Context();
+        if (ctx == nullptr) {
+            // Keep entries and retry next tick.
+            break;
+        }
+
+        const std::string numkeys_str = std::to_string(batch_size);
+
+        std::vector<const char*> argv;
+        std::vector<size_t> argvlen;
+        argv.reserve(4 + batch_size * 2);
+        argvlen.reserve(4 + batch_size * 2);
+
+        argv.push_back("EVAL");
+        argvlen.push_back(4);
+        argv.push_back(kBatchRenewLua);
+        argvlen.push_back(sizeof(kBatchRenewLua) - 1);
+        argv.push_back(numkeys_str.c_str());
+        argvlen.push_back(numkeys_str.size());
+
+        for (size_t i = offset; i < end; ++i) {
+            argv.push_back(snapshot[i].key.c_str());
+            argvlen.push_back(snapshot[i].key.size());
+        }
+
+        argv.push_back(ttl_ms_str.c_str());
+        argvlen.push_back(ttl_ms_str.size());
+
+        for (size_t i = offset; i < end; ++i) {
+            argv.push_back(snapshot[i].value.c_str());
+            argvlen.push_back(snapshot[i].value.size());
+        }
+
+        // Count lease renewal commands separately from redis_command_count_.
+        lease_renewals_count_.fetch_add(1, std::memory_order_relaxed);
+        MetricsEngine::Instance().RecordLeaseRenewal();
+
+        redisReply* reply = static_cast<redisReply*>(
+            redisCommandArgv(ctx, static_cast<int>(argv.size()), argv.data(), argvlen.data()));
+        if (reply == nullptr || reply->type != REDIS_REPLY_ARRAY || ctx->err != 0) {
+            if (reply != nullptr) {
+                freeReplyObject(reply);
+            }
+            scoped_conn.InvalidateAndRelease();
+            // Keep entries and retry next tick.
+            break;
+        }
+
+        const size_t count = std::min(batch_size, reply->elements);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& entry = snapshot[offset + i];
+            const redisReply* elem = reply->element[i];
+            if (elem != nullptr && elem->type == REDIS_REPLY_INTEGER && elem->integer == 1) {
+                ++total_renewed;
+            } else {
+                // Only count as lost if still tracked with the same value.
+                if (lease_table_.RemoveIfMatches(entry.key, entry.value)) {
+                    lease_lost_count_.fetch_add(1, std::memory_order_relaxed);
+                    MetricsEngine::Instance().RecordLeaseLost();
+                }
+            }
+        }
+
+        freeReplyObject(reply);
+    }
+
+    return total_renewed;
 }

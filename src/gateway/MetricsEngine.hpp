@@ -222,6 +222,27 @@ public:
         return redis_fallback_active_.load(std::memory_order_relaxed);
     }
 
+    void RecordLeaseRenewal(uint64_t count = 1) noexcept {
+        lease_renewals_total_.fetch_add(count, std::memory_order_relaxed);
+    }
+    uint64_t GetLeaseRenewalsTotal() const noexcept {
+        return lease_renewals_total_.load(std::memory_order_relaxed);
+    }
+
+    void RecordLeaseLost(uint64_t count = 1) noexcept {
+        lease_lost_total_.fetch_add(count, std::memory_order_relaxed);
+    }
+    uint64_t GetLeaseLostTotal() const noexcept {
+        return lease_lost_total_.load(std::memory_order_relaxed);
+    }
+
+    void RecordReclaimDeferred(uint64_t count = 1) noexcept {
+        reclaim_deferred_total_.fetch_add(count, std::memory_order_relaxed);
+    }
+    uint64_t GetReclaimDeferredTotal() const noexcept {
+        return reclaim_deferred_total_.load(std::memory_order_relaxed);
+    }
+
     uint64_t GetLatencySampleCount() const {
         return latency_sample_count_.load(std::memory_order_relaxed);
     }
@@ -268,6 +289,9 @@ public:
         redis_down_total_.store(0, std::memory_order_relaxed);
         idempotency_ownership_lost_total_.store(0, std::memory_order_relaxed);
         redis_fallback_active_.store(0, std::memory_order_relaxed);
+        lease_renewals_total_.store(0, std::memory_order_relaxed);
+        lease_lost_total_.store(0, std::memory_order_relaxed);
+        reclaim_deferred_total_.store(0, std::memory_order_relaxed);
     }
 
     void DumpMetricsReport() {
@@ -333,6 +357,18 @@ public:
         ss << "# HELP redis_fallback_active Whether Redis idempotency is currently degraded/in fallback mode (1=active, 0=healthy).\n"
            << "# TYPE redis_fallback_active gauge\n"
            << "redis_fallback_active " << redis_fallback_active_.load(std::memory_order_relaxed) << "\n\n";
+
+        ss << "# HELP notification_lease_renewals_total Total batched lease renewal EVAL commands issued.\n"
+           << "# TYPE notification_lease_renewals_total counter\n"
+           << "notification_lease_renewals_total " << lease_renewals_total_.load(std::memory_order_relaxed) << "\n\n";
+
+        ss << "# HELP notification_lease_lost_total Total in-flight leases detected as lost during renewal.\n"
+           << "# TYPE notification_lease_lost_total counter\n"
+           << "notification_lease_lost_total " << lease_lost_total_.load(std::memory_order_relaxed) << "\n\n";
+
+        ss << "# HELP notification_reclaim_deferred_total Total reclaimed stream entries deferred because owner lease is still active.\n"
+           << "# TYPE notification_reclaim_deferred_total counter\n"
+           << "notification_reclaim_deferred_total " << reclaim_deferred_total_.load(std::memory_order_relaxed) << "\n\n";
 
         ss << "# HELP notification_ingestion_rate_total Cumulative count of notification events processed.\n"
            << "# TYPE notification_ingestion_rate_total counter\n";
@@ -426,6 +462,9 @@ private:
     std::atomic<uint64_t> redis_down_total_{0};
     std::atomic<uint64_t> idempotency_ownership_lost_total_{0};
     std::atomic<int> redis_fallback_active_{0};
+    std::atomic<uint64_t> lease_renewals_total_{0};
+    std::atomic<uint64_t> lease_lost_total_{0};
+    std::atomic<uint64_t> reclaim_deferred_total_{0};
 };
 
 #endif 

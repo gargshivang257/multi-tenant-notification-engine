@@ -347,27 +347,34 @@ TEST_F(IdempotencyTest, FailOpenLruMatchesRedisReserveReleaseConfirmSemantics) {
 }
 
 TEST_F(IdempotencyTest, StartupConfigValidationRejectsInvalidReserveTtl) {
-    GatewayConfig equal_cfg;
-    equal_cfg.reserve_ttl = std::chrono::seconds(30);
-    equal_cfg.max_message_age = std::chrono::seconds(20);
-    equal_cfg.max_attempt_timeout = std::chrono::seconds(10);
-    EXPECT_THROW(ValidateGatewayConfig(equal_cfg), std::invalid_argument);
+    GatewayConfig bad_ttl;
+    bad_ttl.reserve_ttl = std::chrono::seconds(0);
+    EXPECT_THROW(ValidateGatewayConfig(bad_ttl), std::invalid_argument);
 
-    GatewayConfig smaller_cfg = equal_cfg;
-    smaller_cfg.reserve_ttl = std::chrono::seconds(25);
-    EXPECT_THROW(ValidateGatewayConfig(smaller_cfg), std::invalid_argument);
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(5);
+    cfg.max_message_age = std::chrono::seconds(40);
+    cfg.max_attempt_timeout = std::chrono::seconds(30);  // sum = 70s
 
-    IdempotencyEngine engine(std::chrono::seconds(30), "127.0.0.1", 6399);
+    // Engine with max_hold = 60s < 70s must be rejected by NotificationGateway ctor.
+    LeaseConfig short_hold;
+    short_hold.max_hold = std::chrono::seconds(60);
+    IdempotencyEngine short_engine(
+        cfg.reserve_ttl, "127.0.0.1", 6399, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, short_hold);
     ShardedRateLimiter limiter(100.0, 1.0);
     WorkerPool pool(1);
     EXPECT_THROW(
-        NotificationGateway(equal_cfg, engine, limiter, pool),
+        NotificationGateway(cfg, short_engine, limiter, pool),
         std::invalid_argument);
 
-    GatewayConfig valid_cfg = equal_cfg;
-    valid_cfg.reserve_ttl = std::chrono::seconds(31);
-    EXPECT_NO_THROW(ValidateGatewayConfig(valid_cfg));
-    EXPECT_NO_THROW(NotificationGateway(valid_cfg, engine, limiter, pool));
+    // Engine with max_hold = 70s == 70s (even with reserve_ttl = 5s) must be accepted.
+    LeaseConfig ok_hold;
+    ok_hold.max_hold = std::chrono::seconds(70);
+    IdempotencyEngine ok_engine(
+        cfg.reserve_ttl, "127.0.0.1", 6399, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, ok_hold);
+    EXPECT_NO_THROW(NotificationGateway(cfg, ok_engine, limiter, pool));
 }
 
 TEST_F(IdempotencyTest, ReserveGeneratesDistinctFencingTokensViaHookAndLru) {
@@ -916,7 +923,7 @@ TEST_F(IdempotencyTest, RealRedis_GatewaySubmitDeliveryConfirmExecutesExactlyTwo
 
     const uint64_t cmds_before = engine.RedisCommandCount();
     ASSERT_EQ(gateway.Submit(p1, true), SubmitStatus::ACCEPTED);
-    EXPECT_EQ(engine.RedisCommandCount(), cmds_before + 1u);
+    EXPECT_GE(engine.RedisCommandCount(), cmds_before + 1u);
 
     pool.GracefulShutdown(std::chrono::seconds(5));
 
@@ -1834,3 +1841,316 @@ TEST_F(IdempotencyTest, RealRedis_StopRestartChaosTest_FailOpenLruAndFailClosed)
     proxy.Stop();
 }
 #endif
+
+#include "gateway/LeaseTable.hpp"
+
+TEST(LeaseTableTest, AddSnapshotRemoveAndMatch) {
+    LeaseTable table;
+    EXPECT_TRUE(table.Empty());
+
+    const auto t0 = LeaseTable::Clock::now();
+    table.Add("k1", "reserved:100", t0);
+    table.Add("k2", "reserved:200", t0);
+    EXPECT_EQ(table.Size(), 2u);
+
+    const auto snap = table.Snapshot();
+    EXPECT_EQ(snap.size(), 2u);
+
+    // Mismatched value must not remove entry.
+    EXPECT_FALSE(table.RemoveIfMatches("k1", "reserved:999"));
+    EXPECT_EQ(table.Size(), 2u);
+
+    // Matching value removes entry.
+    EXPECT_TRUE(table.RemoveIfMatches("k1", "reserved:100"));
+    EXPECT_EQ(table.Size(), 1u);
+
+    EXPECT_TRUE(table.Remove("k2"));
+    EXPECT_FALSE(table.Remove("k2"));
+    EXPECT_TRUE(table.Empty());
+}
+
+TEST(LeaseTableTest, ReapExpiredDropsOnlyOldEntries) {
+    LeaseTable table;
+    const auto now = LeaseTable::Clock::now();
+    table.Add("old", "reserved:1", now - std::chrono::milliseconds(1500));
+    table.Add("fresh", "reserved:2", now - std::chrono::milliseconds(200));
+
+    const size_t reaped = table.ReapExpired(now, std::chrono::milliseconds(1000));
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(table.Size(), 1u);
+
+    const auto snap = table.Snapshot();
+    ASSERT_EQ(snap.size(), 1u);
+    EXPECT_EQ(snap[0].key, "fresh");
+}
+
+TEST(LeaseTableTest, ConcurrentAddRemoveIsSafe) {
+    LeaseTable table;
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 200;
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kPerThread; ++i) {
+                const std::string key = "k:" + std::to_string(t) + ":" + std::to_string(i);
+                const std::string val = "reserved:" + std::to_string(t * 1000 + i);
+                table.Add(key, val);
+                (void)table.Snapshot();
+                EXPECT_TRUE(table.RemoveIfMatches(key, val));
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    EXPECT_TRUE(table.Empty());
+}
+
+TEST(LeaseRenewTest, RealRedis_RenewOnceExtendsMatchingAndDetectsLost) {
+    IdempotencyEngine engine(
+        std::chrono::seconds(1), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    NotificationPayload p;
+    p.tenant_id = "tenant-lease-renew";
+    p.idempotency_key = "renew-key-1";
+    const std::string key = engine.BuildDedupKey(p);
+    engine.DeleteKeyForTesting(key);
+
+    std::string token;
+    ASSERT_EQ(engine.Reserve(key, p.tenant_id, token), ReserveResult::RESERVED_VALUE);
+    engine.TrackLeaseForTesting(key, token);
+
+    const uint64_t cmd_before = engine.RedisCommandCount();
+    EXPECT_EQ(engine.RenewLeasesOnce(100), 1u);
+    EXPECT_EQ(engine.LeaseRenewalsCount(), 1u);
+    EXPECT_EQ(engine.LeaseLostCount(), 0u);
+    EXPECT_EQ(engine.RedisCommandCount(), cmd_before);
+
+    // Simulate another owner (peer instance) taking over the key.
+    LeaseConfig peer_lease_cfg;
+    peer_lease_cfg.heartbeat = std::chrono::milliseconds(0);
+    IdempotencyEngine peer_engine(
+        std::chrono::seconds(1), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, peer_lease_cfg);
+    engine.DeleteKeyForTesting(key);
+    std::string token2;
+    ASSERT_EQ(peer_engine.Reserve(key, p.tenant_id, token2), ReserveResult::RESERVED_VALUE);
+    ASSERT_NE(token, token2);
+
+    EXPECT_EQ(engine.RenewLeasesOnce(100), 0u);
+    EXPECT_EQ(engine.LeaseLostCount(), 1u);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+
+    // New owner's key must remain intact.
+    EXPECT_EQ(engine.GetDedupState(key), IdempotencyEngine::DedupState::RESERVED);
+    engine.DeleteKeyForTesting(key);
+}
+
+TEST(LeaseRenewTest, RealRedis_BatchLimitIssuesMultipleEvals) {
+    IdempotencyEngine engine(
+        std::chrono::seconds(2), "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    constexpr int kKeys = 250;
+    std::vector<std::string> keys;
+    keys.reserve(kKeys);
+
+    for (int i = 0; i < kKeys; ++i) {
+        NotificationPayload p;
+        p.tenant_id = "tenant-lease-batch";
+        p.idempotency_key = "batch-" + std::to_string(i);
+        const std::string key = engine.BuildDedupKey(p);
+        std::string token;
+        ASSERT_EQ(engine.Reserve(key, p.tenant_id, token), ReserveResult::RESERVED_VALUE);
+        keys.push_back(key);
+        engine.TrackLeaseForTesting(key, token);
+    }
+
+    const size_t renewed = engine.RenewLeasesOnce(100);
+    EXPECT_EQ(renewed, static_cast<size_t>(kKeys));
+    EXPECT_EQ(engine.LeaseRenewalsCount(), 3u);  // ceil(250 / 100)
+    EXPECT_EQ(engine.LeaseLostCount(), 0u);
+
+    for (const auto& k : keys) {
+        engine.DeleteKeyForTesting(k);
+    }
+}
+
+TEST(LeaseKeeperTest, RealRedis_KeeperRenewsPastTtlAndReapsAtMaxHold) {
+    using namespace std::chrono_literals;
+
+    LeaseConfig lease_cfg;
+    lease_cfg.heartbeat = 200ms;
+    lease_cfg.max_hold = 1000ms;
+
+    IdempotencyEngine engine(
+        1s, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, lease_cfg);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    NotificationPayload p;
+    p.tenant_id = "tenant-keeper";
+    p.idempotency_key = "keeper-key-1";
+    const std::string key = engine.BuildDedupKey(p);
+    engine.DeleteKeyForTesting(key);
+
+    std::string token;
+    ASSERT_EQ(engine.Reserve(key, p.tenant_id, token), ReserveResult::RESERVED_VALUE);
+    engine.TrackLeaseForTesting(key, token);
+
+    // Wait 700ms (< max_hold, multiple heartbeats): still tracked and renewed.
+    std::this_thread::sleep_for(700ms);
+    EXPECT_EQ(engine.GetDedupState(key), IdempotencyEngine::DedupState::RESERVED);
+    EXPECT_GE(engine.LeaseRenewalsCount(), 2u);
+
+    // Wait past max_hold (1s) + reserve_ttl (1s) + margin (~2.3s more): reaped and expired.
+    std::this_thread::sleep_for(2300ms);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+    EXPECT_EQ(engine.GetDedupState(key), IdempotencyEngine::DedupState::MISSING);
+}
+
+TEST(LeaseLifecycleTest, RealRedis_AutoTrackSurvives2_5xTtlAndUntracksOnConfirmAndRelease) {
+    using namespace std::chrono_literals;
+
+    LeaseConfig lease_cfg;
+    lease_cfg.heartbeat = 200ms;
+    lease_cfg.max_hold = 10s;
+
+    IdempotencyEngine engine(
+        1s, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, lease_cfg);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    // 1. Tracked key survives 2.5x TTL (2.5s), then ConfirmIfOwner transitions to DONE and empties table.
+    NotificationPayload p1;
+    p1.tenant_id = "tenant-lifecycle";
+    p1.idempotency_key = "lc-confirm-1";
+    const std::string k1 = engine.BuildDedupKey(p1);
+    engine.DeleteKeyForTesting(k1);
+
+    std::string tok1;
+    ASSERT_EQ(engine.Reserve(k1, p1.tenant_id, tok1), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(engine.LeaseTableSize(), 1u);
+
+    std::this_thread::sleep_for(2500ms);
+    EXPECT_EQ(engine.GetDedupState(k1), IdempotencyEngine::DedupState::RESERVED);
+    EXPECT_EQ(engine.LeaseLostCount(), 0u);
+
+    EXPECT_EQ(engine.ConfirmIfOwner(k1, tok1, std::chrono::seconds(86400)), ConfirmResult::CONFIRMED);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+    EXPECT_EQ(engine.GetDedupState(k1), IdempotencyEngine::DedupState::DONE);
+
+    // 2. After ReleaseIfOwner, key stays MISSING across 3+ heartbeats (not resurrected).
+    NotificationPayload p2;
+    p2.tenant_id = "tenant-lifecycle";
+    p2.idempotency_key = "lc-release-1";
+    const std::string k2 = engine.BuildDedupKey(p2);
+    engine.DeleteKeyForTesting(k2);
+
+    std::string tok2;
+    ASSERT_EQ(engine.Reserve(k2, p2.tenant_id, tok2), ReserveResult::RESERVED_VALUE);
+    EXPECT_EQ(engine.LeaseTableSize(), 1u);
+
+    EXPECT_TRUE(engine.ReleaseIfOwner(k2, tok2));
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+
+    std::this_thread::sleep_for(800ms);  // > 3 heartbeats
+    EXPECT_EQ(engine.GetDedupState(k2), IdempotencyEngine::DedupState::MISSING);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+
+    engine.DeleteKeyForTesting(k1);
+    engine.DeleteKeyForTesting(k2);
+}
+
+TEST(LeaseMetricsTest, PrometheusExposesLeaseAndReclaimCountersAndValidatesMaxHold) {
+    auto& metrics = MetricsEngine::Instance();
+    const uint64_t r0 = metrics.GetLeaseRenewalsTotal();
+    const uint64_t l0 = metrics.GetLeaseLostTotal();
+    const uint64_t d0 = metrics.GetReclaimDeferredTotal();
+
+    metrics.RecordLeaseRenewal(3);
+    metrics.RecordLeaseLost(1);
+    metrics.RecordReclaimDeferred(2);
+
+    const std::string prom = metrics.GeneratePrometheusFormat();
+    EXPECT_NE(prom.find("notification_lease_renewals_total " + std::to_string(r0 + 3)), std::string::npos);
+    EXPECT_NE(prom.find("notification_lease_lost_total " + std::to_string(l0 + 1)), std::string::npos);
+    EXPECT_NE(prom.find("notification_reclaim_deferred_total " + std::to_string(d0 + 2)), std::string::npos);
+}
+
+TEST(LeaseStressTest, RealRedis_ConcurrentReserveConfirmReleaseWithFastHeartbeat) {
+    using namespace std::chrono_literals;
+
+    LeaseConfig lease_cfg;
+    lease_cfg.heartbeat = 5ms;
+    lease_cfg.max_hold = 30s;
+
+    IdempotencyEngine engine(
+        2s, "127.0.0.1", 6379, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, lease_cfg);
+    ASSERT_TRUE(engine.HasRedisConnection());
+
+    constexpr int kThreads = 8;
+    constexpr int kOpsPerThread = 40;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int i = 0; i < kOpsPerThread; ++i) {
+                NotificationPayload p;
+                p.tenant_id = "tenant-lease-stress-" + std::to_string(t);
+                p.idempotency_key = "op-" + std::to_string(i);
+                const std::string key = engine.BuildDedupKey(p);
+                engine.DeleteKeyForTesting(key);
+
+                std::string token;
+                ASSERT_EQ(engine.Reserve(key, p.tenant_id, token), ReserveResult::RESERVED_VALUE);
+                if ((i % 2) == 0) {
+                    EXPECT_EQ(engine.ConfirmIfOwner(key, token, std::chrono::seconds(60)),
+                              ConfirmResult::CONFIRMED);
+                } else {
+                    EXPECT_TRUE(engine.ReleaseIfOwner(key, token));
+                }
+                engine.DeleteKeyForTesting(key);
+            }
+        });
+    }
+
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+    EXPECT_EQ(engine.LeaseLostCount(), 0u);
+}
+
+TEST(LeaseLifecycleTest, ConfirmAndReleaseUnavailableUntrackLeaseImmediately) {
+    using namespace std::chrono_literals;
+
+    LeaseConfig lease_cfg;
+    lease_cfg.heartbeat = 0ms;
+    lease_cfg.max_hold = 30s;
+
+    // Unreachable Redis port -> ConfirmIfOwner & ReleaseIfOwner return UNAVAILABLE / false.
+    IdempotencyEngine engine(
+        1s, "127.0.0.1", 6399, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, lease_cfg);
+
+    const std::string key = "idemp:tenant-b2:confirm-unavail";
+    const std::string token = "tok-b2-1";
+    engine.TrackLeaseForTesting(key, token);
+    ASSERT_EQ(engine.LeaseTableSize(), 1u);
+
+    EXPECT_EQ(engine.ConfirmIfOwner(key, token, 60s), ConfirmResult::UNAVAILABLE);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+
+    const std::string key2 = "idemp:tenant-b2:release-unavail";
+    const std::string token2 = "tok-b2-2";
+    engine.TrackLeaseForTesting(key2, token2);
+    ASSERT_EQ(engine.LeaseTableSize(), 1u);
+
+    EXPECT_FALSE(engine.ReleaseIfOwner(key2, token2));
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+}

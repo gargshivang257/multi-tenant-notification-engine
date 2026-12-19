@@ -1,4 +1,5 @@
 #include "gateway/RedisStreamConsumer.hpp"
+#include "gateway/MetricsEngine.hpp"
 #include "gateway/Logger.hpp"
 
 #include <algorithm>
@@ -291,7 +292,6 @@ void RedisStreamConsumer::ParseEntriesArray(redisReply* entries_array,
         entry.entry_id.assign(id_reply->str, id_reply->len);
         entry.is_critical = config_.default_is_critical;
         entry.is_reclaimed = is_reclaimed;
-        entry.allow_release_reserved = is_reclaimed;
 
         for (size_t f = 0; f + 1 < fields_reply->elements; f += 2) {
             redisReply* key_reply = fields_reply->element[f];
@@ -541,12 +541,8 @@ RedisStreamConsumer::EntryOutcome RedisStreamConsumer::ProcessEntry(StreamEntry&
                     ack_ctx_->Acknowledge(entry.entry_id);
                     return EntryOutcome::HANDLED;
                 }
-                if (state == IdempotencyEngine::DedupState::RESERVED &&
-                    entry.allow_release_reserved) {
-                    entry.allow_release_reserved = false;
-                    // TODO(item 2): replace with lease-based reclaim
-                    idempotency_.ReleaseIfReserved(dedup_key);
-                    continue;
+                if (state == IdempotencyEngine::DedupState::RESERVED) {
+                    MetricsEngine::Instance().RecordReclaimDeferred();
                 }
                 return EntryOutcome::RETRY_LATER;
             }
