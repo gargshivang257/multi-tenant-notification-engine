@@ -62,6 +62,7 @@ add_library(gateway_lib STATIC
     src/gateway/RedisStreamConsumer.cpp
     src/gateway/ShardedRateLimiter.cpp
     src/worker/WorkerPool.cpp
+    src/worker/DlqCrypto.cpp
     src/worker/DlqManager.cpp
     src/providers/MockProvider.cpp
     src/providers/CircuitBreaker.cpp
@@ -100,6 +101,7 @@ add_executable(engine_tests
     tests/test_work_queue.cpp
     tests/test_metrics.cpp
     tests/test_idempotency.cpp
+    tests/test_dlq_crypto.cpp
     tests/test_dlq_persistence.cpp
     tests/test_sprint3.cpp
     tests/test_sprint4.cpp
