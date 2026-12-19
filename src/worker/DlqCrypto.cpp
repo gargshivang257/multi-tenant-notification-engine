@@ -1,9 +1,11 @@
 #include "worker/DlqCrypto.hpp"
 
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -20,6 +22,20 @@ struct EvpCipherCtxDeleter {
 };
 
 using EvpCipherCtxPtr = std::unique_ptr<EVP_CIPHER_CTX, EvpCipherCtxDeleter>;
+
+bool IsValidKidChar(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') ||
+           c == '.' || c == '_' || c == '-';
+}
+
+bool IsValidKid(std::string_view kid) noexcept {
+    if (kid.empty() || kid.size() > 64) {
+        return false;
+    }
+    return std::all_of(kid.begin(), kid.end(), IsValidKidChar);
+}
 
 int HexNibble(char c) noexcept {
     if (c >= '0' && c <= '9') {
@@ -102,9 +118,29 @@ struct KeyMaterial {
     }
 };
 
+struct KeyEntryHexCleaner {
+    DlqKeyEntry& primary;
+    std::vector<DlqKeyEntry>& previous;
+
+    ~KeyEntryHexCleaner() {
+        CleanseString(primary.key_hex);
+        for (auto& entry : previous) {
+            CleanseString(entry.key_hex);
+        }
+    }
+
+    static void CleanseString(std::string& s) noexcept {
+        if (!s.empty()) {
+            OPENSSL_cleanse(s.data(), s.size());
+            s.clear();
+        }
+    }
+};
+
 KeyMaterial ParseKeyEntry(const DlqKeyEntry& entry) {
-    if (entry.kid.empty()) {
-        throw std::invalid_argument("DLQ key id (kid) must not be empty");
+    if (!IsValidKid(entry.kid)) {
+        throw std::invalid_argument(
+            "DLQ key id (kid) must match [A-Za-z0-9._-]{1,64}");
     }
     if (entry.key_hex.size() != DlqCrypto::kKeyHexLen) {
         throw std::invalid_argument(
@@ -114,6 +150,13 @@ KeyMaterial ParseKeyEntry(const DlqKeyEntry& entry) {
     material.kid = entry.kid;
     if (!HexDecodeExact(entry.key_hex, material.bytes.data(), material.bytes.size())) {
         throw std::invalid_argument("DLQ AES-256 key contains non-hex characters");
+    }
+    const bool all_zero = std::all_of(
+        material.bytes.begin(),
+        material.bytes.end(),
+        [](uint8_t b) { return b == 0; });
+    if (all_zero) {
+        throw std::invalid_argument("DLQ AES-256 key must not be all zeros");
     }
     return material;
 }
@@ -129,6 +172,7 @@ DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
 
     EvpCipherCtxPtr ctx(EVP_CIPHER_CTX_new());
     if (!ctx) {
+        ERR_clear_error();
         throw std::runtime_error("EVP_CIPHER_CTX_new failed");
     }
 
@@ -136,6 +180,7 @@ DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
         EVP_CIPHER_CTX_ctrl(
             ctx.get(), EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(iv.size()), nullptr) != 1 ||
         EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key.bytes.data(), iv.data()) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("EVP_EncryptInit_ex failed for AES-256-GCM");
     }
 
@@ -146,6 +191,7 @@ DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
                               &aad_len,
                               reinterpret_cast<const unsigned char*>(aad.data()),
                               static_cast<int>(aad.size())) != 1) {
+            ERR_clear_error();
             throw std::runtime_error("EVP_EncryptUpdate failed while processing AAD");
         }
     }
@@ -159,6 +205,7 @@ DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
                               &out_len,
                               reinterpret_cast<const unsigned char*>(plaintext.data()),
                               static_cast<int>(plaintext.size())) != 1) {
+            ERR_clear_error();
             throw std::runtime_error("EVP_EncryptUpdate failed");
         }
         total_len += out_len;
@@ -166,6 +213,7 @@ DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
 
     int final_len = 0;
     if (EVP_EncryptFinal_ex(ctx.get(), out.data() + total_len, &final_len) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("EVP_EncryptFinal_ex failed");
     }
     total_len += final_len;
@@ -174,6 +222,7 @@ DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
                             EVP_CTRL_GCM_GET_TAG,
                             static_cast<int>(DlqCrypto::kTagBytes),
                             out.data() + total_len) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("EVP_CTRL_GCM_GET_TAG failed");
     }
 
@@ -194,6 +243,8 @@ struct DlqCrypto::KeyRing {
 
 DlqCrypto::DlqCrypto(DlqKeyEntry primary_key, std::vector<DlqKeyEntry> previous_keys)
     : ring_(std::make_unique<KeyRing>()) {
+    KeyEntryHexCleaner cleaner{primary_key, previous_keys};
+
     ring_->keys.reserve(1 + previous_keys.size());
     ring_->keys.push_back(ParseKeyEntry(primary_key));
 
@@ -228,6 +279,7 @@ DlqEncryptedEnvelope DlqCrypto::Encrypt(std::string_view plaintext,
 
     std::array<uint8_t, kIvBytes> iv{};
     if (RAND_bytes(iv.data(), static_cast<int>(iv.size())) != 1) {
+        ERR_clear_error();
         throw std::runtime_error("RAND_bytes failed to generate 96-bit AES-GCM IV");
     }
     return EncryptWithIv(ring_->keys.front(), plaintext, aad, iv);
@@ -250,7 +302,7 @@ DlqEncryptedEnvelope DlqCrypto::EncryptWithFixedIvForTesting(
 
 DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
                                     std::string_view aad) const {
-    if (!ring_ || ring_->keys.empty() || envelope.kid.empty()) {
+    if (!ring_ || ring_->keys.empty() || !IsValidKid(envelope.kid)) {
         return {DlqDecryptStatus::INVALID_ENVELOPE, {}};
     }
 
@@ -283,14 +335,16 @@ DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
 
     EvpCipherCtxPtr ctx(EVP_CIPHER_CTX_new());
     if (!ctx) {
-        return {DlqDecryptStatus::AUTH_FAILED, {}};
+        ERR_clear_error();
+        return {DlqDecryptStatus::INTERNAL_ERROR, {}};
     }
 
     if (EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
         EVP_CIPHER_CTX_ctrl(
             ctx.get(), EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(iv.size()), nullptr) != 1 ||
         EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key->bytes.data(), iv.data()) != 1) {
-        return {DlqDecryptStatus::AUTH_FAILED, {}};
+        ERR_clear_error();
+        return {DlqDecryptStatus::INTERNAL_ERROR, {}};
     }
 
     if (!aad.empty()) {
@@ -300,7 +354,8 @@ DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
                               &aad_len,
                               reinterpret_cast<const unsigned char*>(aad.data()),
                               static_cast<int>(aad.size())) != 1) {
-            return {DlqDecryptStatus::AUTH_FAILED, {}};
+            ERR_clear_error();
+            return {DlqDecryptStatus::INTERNAL_ERROR, {}};
         }
     }
 
@@ -313,8 +368,9 @@ DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
                               &out_len,
                               ct_and_tag.data(),
                               static_cast<int>(ct_len)) != 1) {
+            ERR_clear_error();
             OPENSSL_cleanse(plaintext_buf.data(), plaintext_buf.size());
-            return {DlqDecryptStatus::AUTH_FAILED, {}};
+            return {DlqDecryptStatus::INTERNAL_ERROR, {}};
         }
         total_len += out_len;
     }
@@ -323,8 +379,9 @@ DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
                             EVP_CTRL_GCM_SET_TAG,
                             static_cast<int>(kTagBytes),
                             ct_and_tag.data() + ct_len) != 1) {
+        ERR_clear_error();
         OPENSSL_cleanse(plaintext_buf.data(), plaintext_buf.size());
-        return {DlqDecryptStatus::AUTH_FAILED, {}};
+        return {DlqDecryptStatus::INTERNAL_ERROR, {}};
     }
 
     int final_len = 0;
@@ -332,6 +389,7 @@ DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
             ctx.get(),
             reinterpret_cast<unsigned char*>(plaintext_buf.data()) + total_len,
             &final_len) <= 0) {
+        ERR_clear_error();
         OPENSSL_cleanse(plaintext_buf.data(), plaintext_buf.size());
         return {DlqDecryptStatus::AUTH_FAILED, {}};
     }

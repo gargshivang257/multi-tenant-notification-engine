@@ -77,7 +77,8 @@ TEST(DlqCryptoTest, RoundTripWithAad) {
 }
 
 TEST(DlqCryptoTest, NistKnownAnswerTest_Aes256Gcm) {
-    // NIST SP 800-38D / GCM Test Case 16 (256-bit key, 96-bit IV, 60-byte PT, 20-byte AAD)
+    // Source: Original GCM specification (McGrew & Viega, "The Galois/Counter Mode
+    // of Operation (GCM)"), Test Case 16 (256-bit key, 96-bit IV, 60-byte PT, 20-byte AAD).
     const std::string key_hex =
         "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308";
     const std::string iv_hex = "cafebabefacedbaddecaf888";
@@ -223,6 +224,126 @@ TEST(DlqCryptoTest, InvalidKeysThrowAtConstruction) {
             DlqKeyEntry{"k1", std::string(kKeyA)},
             {DlqKeyEntry{"k1", std::string(kKeyB)}}),
         std::invalid_argument);
+    // All-zero 32-byte key (primary and previous)
+    const std::string all_zero_key(64, '0');
+    EXPECT_THROW(DlqCrypto(DlqKeyEntry{"k-zero", all_zero_key}), std::invalid_argument);
+    EXPECT_THROW(
+        DlqCrypto(
+            DlqKeyEntry{"k1", std::string(kKeyA)},
+            {DlqKeyEntry{"k-zero", all_zero_key}}),
+        std::invalid_argument);
+    // Invalid kid characters or length (>64, quotes, newlines, spaces, slashes)
+    EXPECT_THROW(
+        DlqCrypto(DlqKeyEntry{std::string(65, 'a'), std::string(kKeyA)}),
+        std::invalid_argument);
+    for (std::string_view bad_kid : {"k\"1", "k\n1", "k\r1", "k 1", "k/1", "k:1"}) {
+        EXPECT_THROW(
+            DlqCrypto(DlqKeyEntry{std::string(bad_kid), std::string(kKeyA)}),
+            std::invalid_argument)
+            << "Expected throw for bad_kid=" << bad_kid;
+        EXPECT_THROW(
+            DlqCrypto(
+                DlqKeyEntry{"valid-primary", std::string(kKeyA)},
+                {DlqKeyEntry{std::string(bad_kid), std::string(kKeyB)}}),
+            std::invalid_argument)
+            << "Expected throw for bad previous kid=" << bad_kid;
+    }
+    // Valid kid containing all allowed character classes [A-Za-z0-9._-]{1,64}
+    const std::string max_valid_kid =
+        "Key_2026-12.prod-Alpha_0123456789.ABCDEFGHIJKLMNOPQRSTUVWXYZ_xyz";
+    ASSERT_EQ(max_valid_kid.size(), 64u);
+    DlqCrypto valid_crypto(DlqKeyEntry{max_valid_kid, std::string(kKeyA)});
+    EXPECT_EQ(valid_crypto.PrimaryKid(), max_valid_kid);
+}
+
+TEST(DlqCryptoTest, DecryptRejectsMalformedAndTamperedEnvelopesWithExactStatus) {
+    DlqCrypto crypto(DlqKeyEntry{"k1", std::string(kKeyA)});
+    const std::string plaintext = "OTP 739104 for +15551234567";
+    const std::string aad = "tenant-neg|msg-99";
+    const DlqEncryptedEnvelope env = crypto.Encrypt(plaintext, aad);
+
+    // Tampered kid -> UNKNOWN_KID
+    {
+        DlqEncryptedEnvelope tampered = env;
+        tampered.kid = "k-unknown";
+        const DlqDecryptResult res = crypto.Decrypt(tampered, aad);
+        EXPECT_EQ(res.status, DlqDecryptStatus::UNKNOWN_KID);
+        EXPECT_TRUE(res.plaintext.empty());
+    }
+
+    // Odd-length hex and non-hex characters in IV -> INVALID_ENVELOPE
+    for (std::string_view bad_iv : {
+             std::string_view(env.iv_hex).substr(0, env.iv_hex.size() - 1),
+             std::string_view("zzzzzzzzzzzzzzzzzzzzzzzz")}) {
+        DlqEncryptedEnvelope tampered = env;
+        tampered.iv_hex = std::string(bad_iv);
+        const DlqDecryptResult res = crypto.Decrypt(tampered, aad);
+        EXPECT_EQ(res.status, DlqDecryptStatus::INVALID_ENVELOPE);
+        EXPECT_TRUE(res.plaintext.empty());
+    }
+
+    // Odd-length hex and non-hex characters in ciphertext -> INVALID_ENVELOPE
+    {
+        DlqEncryptedEnvelope odd_ct = env;
+        odd_ct.ciphertext_hex.pop_back();
+        const DlqDecryptResult res = crypto.Decrypt(odd_ct, aad);
+        EXPECT_EQ(res.status, DlqDecryptStatus::INVALID_ENVELOPE);
+        EXPECT_TRUE(res.plaintext.empty());
+
+        DlqEncryptedEnvelope non_hex_ct = env;
+        non_hex_ct.ciphertext_hex[0] = 'g';
+        const DlqDecryptResult res2 = crypto.Decrypt(non_hex_ct, aad);
+        EXPECT_EQ(res2.status, DlqDecryptStatus::INVALID_ENVELOPE);
+        EXPECT_TRUE(res2.plaintext.empty());
+    }
+
+    // Wrong-length IV (empty, 11 bytes, 13 bytes) -> INVALID_ENVELOPE
+    for (std::string_view bad_len_iv : {
+             std::string_view(""),
+             std::string_view("00112233445566778899aa"),
+             std::string_view("00112233445566778899aabbcc")}) {
+        DlqEncryptedEnvelope tampered = env;
+        tampered.iv_hex = std::string(bad_len_iv);
+        const DlqDecryptResult res = crypto.Decrypt(tampered, aad);
+        EXPECT_EQ(res.status, DlqDecryptStatus::INVALID_ENVELOPE);
+        EXPECT_TRUE(res.plaintext.empty());
+    }
+
+    // Ciphertext shorter than 16-byte tag -> INVALID_ENVELOPE
+    for (size_t short_bytes : {size_t{0}, size_t{1}, size_t{15}}) {
+        DlqEncryptedEnvelope tampered = env;
+        tampered.ciphertext_hex = env.ciphertext_hex.substr(0, short_bytes * 2);
+        const DlqDecryptResult res = crypto.Decrypt(tampered, aad);
+        EXPECT_EQ(res.status, DlqDecryptStatus::INVALID_ENVELOPE);
+        EXPECT_TRUE(res.plaintext.empty());
+    }
+
+    // Truncation loop across every byte length 0..N
+    const size_t total_bytes = env.ciphertext_hex.size() / 2;
+    for (size_t len = 0; len <= total_bytes; ++len) {
+        DlqEncryptedEnvelope truncated = env;
+        truncated.ciphertext_hex = env.ciphertext_hex.substr(0, len * 2);
+        const DlqDecryptResult res = crypto.Decrypt(truncated, aad);
+        if (len < DlqCrypto::kTagBytes) {
+            EXPECT_EQ(res.status, DlqDecryptStatus::INVALID_ENVELOPE) << "len=" << len;
+            EXPECT_TRUE(res.plaintext.empty());
+        } else if (len < total_bytes) {
+            EXPECT_EQ(res.status, DlqDecryptStatus::AUTH_FAILED) << "len=" << len;
+            EXPECT_TRUE(res.plaintext.empty());
+        } else {
+            EXPECT_EQ(res.status, DlqDecryptStatus::OK) << "len=" << len;
+            EXPECT_EQ(res.plaintext, plaintext);
+        }
+    }
+
+    // Appended extra byte to ciphertext -> AUTH_FAILED
+    {
+        DlqEncryptedEnvelope extended = env;
+        extended.ciphertext_hex += "00";
+        const DlqDecryptResult res = crypto.Decrypt(extended, aad);
+        EXPECT_EQ(res.status, DlqDecryptStatus::AUTH_FAILED);
+        EXPECT_TRUE(res.plaintext.empty());
+    }
 }
 
 TEST(DlqCryptoTest, IvUniqueness_100kEncryptsProduceDistinctIvs) {

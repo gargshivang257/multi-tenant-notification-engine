@@ -31,6 +31,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Enforce test-only EncryptWithFixedIv hook is not referenced in src/
+        run: |
+          if grep -rn "EncryptWithFixedIv" src/ | grep -v "src/worker/DlqCrypto"; then
+            echo "ERROR: EncryptWithFixedIv* must only exist in src/worker/DlqCrypto.*"
+            exit 1
+          fi
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -83,6 +90,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Enforce test-only EncryptWithFixedIv hook is not referenced in src/
+        run: |
+          if grep -rn "EncryptWithFixedIv" src/ | grep -v "src/worker/DlqCrypto"; then
+            echo "ERROR: EncryptWithFixedIv* must only exist in src/worker/DlqCrypto.*"
+            exit 1
+          fi
 
       - name: Install system dependencies
         run: |

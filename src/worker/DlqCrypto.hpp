@@ -23,7 +23,8 @@ enum class DlqDecryptStatus {
     OK,
     UNKNOWN_KID,
     INVALID_ENVELOPE,
-    AUTH_FAILED
+    AUTH_FAILED,
+    INTERNAL_ERROR
 };
 
 struct DlqDecryptResult {
@@ -60,7 +61,10 @@ public:
     DlqDecryptResult Decrypt(const DlqEncryptedEnvelope& envelope,
                              std::string_view aad = {}) const;
 
-    // Test-only deterministic IV hook for NIST CAVP / GCM Known-Answer Tests.
+    // WARNING: STRICTLY TEST-ONLY HOOK FOR DETERMINISTIC KNOWN-ANSWER TESTS (KAT).
+    // NEVER CALL IN PRODUCTION CODE. Reusing an IV under the same AES-GCM key
+    // catastrophically breaks both confidentiality (keystream reuse) and authenticity
+    // (GHASH authentication key recovery). Enforced by CI grep gate.
     DlqEncryptedEnvelope EncryptWithFixedIvForTesting(std::string_view plaintext,
                                                       std::string_view aad,
                                                       std::string_view iv_hex) const;

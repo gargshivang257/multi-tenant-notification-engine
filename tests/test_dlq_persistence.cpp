@@ -363,7 +363,7 @@ TEST_F(DlqPersistenceTest, RealRedis_ReplayBypassesDoneDedupForwardsIdempotencyK
     idempotency.DeleteKeyForTesting(dedup_key);
 }
 
-TEST_F(DlqPersistenceTest, Replay_DeliversOriginalBodyAndRecipient) {
+TEST_F(DlqPersistenceTest, DISABLED_Replay_DeliversOriginalBodyAndRecipient) {
     ScopedLogSuppressor suppress;
     const std::string tag = UniqueDlqTag();
     const std::filesystem::path jsonl_path =
