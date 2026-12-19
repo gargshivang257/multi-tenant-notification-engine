@@ -4,6 +4,7 @@
 #include <openssl/crypto.h>
 
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -66,6 +67,40 @@ bool ReadLengthPrefixed(std::string_view bytes,
     return true;
 }
 
+std::string SerializeRecordJson(const DlqRecordInput& input,
+                                std::string_view mode,
+                                std::string_view kid,
+                                int64_t exp,
+                                const DlqEncryptedEnvelope* envelope) {
+    const std::string masked_recipient = DlqSanitizer::MaskRecipient(input.recipient);
+    std::ostringstream json;
+    json << "{"
+         << "\"v\": " << kRecordVersion << ", "
+         << "\"mode\": \"" << DlqSanitizer::EscapeJson(mode) << "\", ";
+    if (!kid.empty() || envelope != nullptr) {
+        json << "\"kid\": \"" << DlqSanitizer::EscapeJson(kid) << "\", "
+             << "\"exp\": " << exp << ", ";
+    }
+    json << "\"tenant_id\": \"" << DlqSanitizer::EscapeJson(input.tenant_id) << "\", "
+         << "\"message_id\": \"" << DlqSanitizer::EscapeJson(input.message_id) << "\", "
+         << "\"channel\": \"" << DlqSanitizer::EscapeJson(input.channel) << "\", "
+         << "\"template_id\": \"" << DlqSanitizer::EscapeJson(input.template_id) << "\", "
+         << "\"idempotency_key\": \"" << DlqSanitizer::EscapeJson(input.idempotency_key) << "\", "
+         << "\"recipient\": \"" << DlqSanitizer::EscapeJson(masked_recipient) << "\", "
+         << "\"error\": \"" << DlqSanitizer::EscapeJson(input.error_detail) << "\", "
+         << "\"category\": \"" << DlqSanitizer::EscapeJson(input.category) << "\", "
+         << "\"attempt_count\": " << input.attempt_count << ", "
+         << "\"timestamp\": " << input.timestamp_ms;
+    if (envelope != nullptr) {
+        json << ", \"iv\": \"" << DlqSanitizer::EscapeJson(envelope->iv_hex) << "\", "
+             << "\"ct\": \"" << DlqSanitizer::EscapeJson(envelope->ciphertext_hex) << "\"";
+    } else {
+        json << ", \"body\": \"[REDACTED]\"";
+    }
+    json << "}";
+    return json.str();
+}
+
 } // namespace
 
 std::string BuildAad(int32_t version,
@@ -98,6 +133,14 @@ std::string BuildAad(int32_t version,
     AppendLengthPrefixed(aad, template_id);
     AppendLengthPrefixed(aad, idempotency_key);
     return aad;
+}
+
+std::string EncodeRedacted(const DlqRecordInput& input) {
+    std::string json = SerializeRecordJson(input, "redacted", "", 0, nullptr);
+    if (json.size() > kMaxRecordBytes) {
+        throw std::invalid_argument("Encoded redacted DLQ record exceeds kMaxRecordBytes");
+    }
+    return json;
 }
 
 namespace detail {
