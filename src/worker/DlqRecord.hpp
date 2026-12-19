@@ -26,13 +26,13 @@ enum class DlqDecodeStatus {
 };
 
 struct DlqRecordInput {
-    std::string tenant_id;
-    std::string message_id;
-    std::string channel;
-    std::string template_id;
-    std::string idempotency_key;
-    std::string recipient;
-    std::string body;
+    std::string tenant_id{};
+    std::string message_id{};
+    std::string channel{};
+    std::string template_id{};
+    std::string idempotency_key{};
+    std::string recipient{};
+    std::string body{};
     std::string error_detail;
     std::string category;
     int32_t attempt_count{0};
@@ -41,14 +41,14 @@ struct DlqRecordInput {
 
 struct DlqDecodeResult {
     DlqDecodeStatus status{DlqDecodeStatus::MALFORMED};
-    std::string tenant_id;
-    std::string message_id;
-    std::string channel;
-    std::string template_id;
-    std::string idempotency_key;
-    std::string recipient;
-    std::string body;
-    std::string kid;
+    std::string tenant_id{};
+    std::string message_id{};
+    std::string channel{};
+    std::string template_id{};
+    std::string idempotency_key{};
+    std::string recipient{};
+    std::string body{};
+    std::string kid{};
     int64_t exp{0};
 
     explicit operator bool() const noexcept {
@@ -79,8 +79,8 @@ DlqDecodeResult DecodeForReplay(std::string_view record_json,
 namespace detail {
 
 struct InnerPayload {
-    std::string recipient;
-    std::string body;
+    std::string recipient{};
+    std::string body{};
 };
 
 std::string EncodeInnerPayload(std::string_view recipient, std::string_view body);
