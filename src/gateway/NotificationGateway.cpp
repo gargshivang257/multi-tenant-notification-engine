@@ -11,6 +11,11 @@ NotificationGateway::NotificationGateway(GatewayConfig config,
       rate_limiter_(rate_limiter),
       worker_pool_(worker_pool) {
     ValidateGatewayConfig(config_);
+    if (idempotency_.LeaseMaxHold() < config_.max_message_age + config_.max_attempt_timeout) {
+        throw std::invalid_argument(
+            "Invalid GatewayConfig: IdempotencyEngine lease max_hold must be >= "
+            "max_message_age + max_attempt_timeout");
+    }
 }
 
 SubmitStatus NotificationGateway::Submit(NotificationPayload payload, bool is_critical) {

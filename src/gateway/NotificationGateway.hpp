@@ -16,7 +16,6 @@ struct GatewayConfig {
     std::chrono::seconds max_message_age{60};
     std::chrono::seconds max_attempt_timeout{30};
     std::chrono::seconds confirm_ttl{86400};
-    std::chrono::seconds lease_max_hold{300};
 };
 
 inline void ValidateGatewayConfig(const GatewayConfig& cfg) {
@@ -26,16 +25,6 @@ inline void ValidateGatewayConfig(const GatewayConfig& cfg) {
         cfg.confirm_ttl <= std::chrono::seconds{0}) {
         throw std::invalid_argument(
             "Invalid GatewayConfig: TTL and timeout durations must be positive/non-negative");
-    }
-    if (cfg.reserve_ttl <= cfg.max_message_age + cfg.max_attempt_timeout) {
-        throw std::invalid_argument(
-            "Invalid GatewayConfig: reserve_ttl must be strictly greater than "
-            "max_message_age + max_attempt_timeout");
-    }
-    if (cfg.lease_max_hold < cfg.max_message_age + cfg.max_attempt_timeout) {
-        throw std::invalid_argument(
-            "Invalid GatewayConfig: lease_max_hold must be >= "
-            "max_message_age + max_attempt_timeout");
     }
 }
 

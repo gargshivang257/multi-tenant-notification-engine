@@ -761,6 +761,9 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
                                                 std::chrono::seconds confirm_ttl) {
     const std::string expected_value =
         expected_token.empty() ? std::string{} : MakeReservedValue(expected_token);
+    if (!expected_value.empty()) {
+        lease_table_.RemoveIfMatches(dedup_key, expected_value);
+    }
 
     if (!redis_pool_.IsHealthy()) {
         if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
@@ -787,7 +790,6 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
 
     const std::string confirm_seconds =
         std::to_string(std::max<long long>(1, confirm_ttl.count()));
-    const bool was_tracked = lease_table_.RemoveIfMatches(dedup_key, expected_value);
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     std::array<const char*, 6> argv = {
         "EVAL",
@@ -814,9 +816,6 @@ ConfirmResult IdempotencyEngine::ConfirmIfOwner(const std::string& dedup_key,
         scoped_conn.InvalidateAndRelease();
         if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
             ConfirmLocalLruIfOwner(dedup_key, expected_value, confirm_ttl);
-        }
-        if (was_tracked) {
-            lease_table_.Add(dedup_key, expected_value);
         }
         return ConfirmResult::UNAVAILABLE;
     }
@@ -875,6 +874,7 @@ bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
         return false;
     }
     const std::string expected_value = MakeReservedValue(expected_token);
+    lease_table_.RemoveIfMatches(dedup_key, expected_value);
     if (fallback_policy_ == RedisFallbackPolicy::FailOpenLRU) {
         EraseLocalLruIfValueMatches(dedup_key, expected_value);
     }
@@ -890,8 +890,6 @@ bool IdempotencyEngine::ReleaseIfOwner(const std::string& dedup_key,
 
     static constexpr char kReleaseIfOwnerLua[] =
         "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
-
-    lease_table_.RemoveIfMatches(dedup_key, expected_value);
 
     redis_command_count_.fetch_add(1, std::memory_order_relaxed);
     std::array<const char*, 5> argv = {

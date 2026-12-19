@@ -253,6 +253,7 @@ private:
     RedisSetNxExHook redis_test_hook_;
 public:
     size_t RenewLeasesOnce(size_t batch_limit = 100);
+    std::chrono::milliseconds LeaseMaxHold() const noexcept { return lease_max_hold_; }
     size_t LeaseTableSize() const { return lease_table_.Size(); }
     uint64_t LeaseRenewalsCount() const { return lease_renewals_count_.load(std::memory_order_relaxed); }
     uint64_t LeaseLostCount() const { return lease_lost_count_.load(std::memory_order_relaxed); }

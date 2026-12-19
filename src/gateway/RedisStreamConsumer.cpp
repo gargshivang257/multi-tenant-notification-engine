@@ -541,6 +541,9 @@ RedisStreamConsumer::EntryOutcome RedisStreamConsumer::ProcessEntry(StreamEntry&
                     ack_ctx_->Acknowledge(entry.entry_id);
                     return EntryOutcome::HANDLED;
                 }
+                if (state == IdempotencyEngine::DedupState::RESERVED) {
+                    MetricsEngine::Instance().RecordReclaimDeferred();
+                }
                 return EntryOutcome::RETRY_LATER;
             }
 

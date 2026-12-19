@@ -1029,6 +1029,7 @@ TEST_F(RedisConsumerGroupTest, RealRedis_SlowButAliveDoesNotDuplicate) {
     const std::string tag = UniqueCgTag();
     const std::string stream_key = "stream:cg:slow:" + tag;
     const std::string group_name = "grp-slow-" + tag;
+    const uint64_t deferred_before = MetricsEngine::Instance().GetReclaimDeferredTotal();
     const std::string tenant = "tenant-cg-slow-" + tag;
     const std::string dlq_stream = "dlq:cg:slow:" + tag;
 
@@ -1182,6 +1183,10 @@ TEST_F(RedisConsumerGroupTest, RealRedis_SlowButAliveDoesNotDuplicate) {
     pool_a.Stop();
     pool_b.Stop();
 
+    const auto final_val = idempotency_a.GetValueForTesting(dedup_key);
+    const auto final_pending = RedisStreamConsumer::GetPendingCount(admin_pool, stream_key, group_name);
+    const uint64_t deferred_after = MetricsEngine::Instance().GetReclaimDeferredTotal();
+
     // Cleanup Redis keys.
     idempotency_a.DeleteKeyForTesting(dedup_key);
     DeleteRedisKey(admin_pool, stream_key);
@@ -1193,4 +1198,9 @@ TEST_F(RedisConsumerGroupTest, RealRedis_SlowButAliveDoesNotDuplicate) {
         << "Consumer B sent while Consumer A was still blocked in Send";
     EXPECT_EQ(a_deliveries.load() + b_deliveries.load(), 1)
         << "a=" << a_deliveries.load() << " b=" << b_deliveries.load();
+    EXPECT_GT(deferred_after, deferred_before)
+        << "Expected Consumer B to defer at least one reclaimed RESERVED entry";
+    EXPECT_EQ(final_val, std::optional<std::string>("done"));
+    ASSERT_TRUE(final_pending.has_value());
+    EXPECT_EQ(*final_pending, 0u);
 }

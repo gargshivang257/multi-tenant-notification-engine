@@ -347,27 +347,34 @@ TEST_F(IdempotencyTest, FailOpenLruMatchesRedisReserveReleaseConfirmSemantics) {
 }
 
 TEST_F(IdempotencyTest, StartupConfigValidationRejectsInvalidReserveTtl) {
-    GatewayConfig equal_cfg;
-    equal_cfg.reserve_ttl = std::chrono::seconds(30);
-    equal_cfg.max_message_age = std::chrono::seconds(20);
-    equal_cfg.max_attempt_timeout = std::chrono::seconds(10);
-    EXPECT_THROW(ValidateGatewayConfig(equal_cfg), std::invalid_argument);
+    GatewayConfig bad_ttl;
+    bad_ttl.reserve_ttl = std::chrono::seconds(0);
+    EXPECT_THROW(ValidateGatewayConfig(bad_ttl), std::invalid_argument);
 
-    GatewayConfig smaller_cfg = equal_cfg;
-    smaller_cfg.reserve_ttl = std::chrono::seconds(25);
-    EXPECT_THROW(ValidateGatewayConfig(smaller_cfg), std::invalid_argument);
+    GatewayConfig cfg;
+    cfg.reserve_ttl = std::chrono::seconds(5);
+    cfg.max_message_age = std::chrono::seconds(40);
+    cfg.max_attempt_timeout = std::chrono::seconds(30);  // sum = 70s
 
-    IdempotencyEngine engine(std::chrono::seconds(30), "127.0.0.1", 6399);
+    // Engine with max_hold = 60s < 70s must be rejected by NotificationGateway ctor.
+    LeaseConfig short_hold;
+    short_hold.max_hold = std::chrono::seconds(60);
+    IdempotencyEngine short_engine(
+        cfg.reserve_ttl, "127.0.0.1", 6399, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, short_hold);
     ShardedRateLimiter limiter(100.0, 1.0);
     WorkerPool pool(1);
     EXPECT_THROW(
-        NotificationGateway(equal_cfg, engine, limiter, pool),
+        NotificationGateway(cfg, short_engine, limiter, pool),
         std::invalid_argument);
 
-    GatewayConfig valid_cfg = equal_cfg;
-    valid_cfg.reserve_ttl = std::chrono::seconds(31);
-    EXPECT_NO_THROW(ValidateGatewayConfig(valid_cfg));
-    EXPECT_NO_THROW(NotificationGateway(valid_cfg, engine, limiter, pool));
+    // Engine with max_hold = 70s == 70s (even with reserve_ttl = 5s) must be accepted.
+    LeaseConfig ok_hold;
+    ok_hold.max_hold = std::chrono::seconds(70);
+    IdempotencyEngine ok_engine(
+        cfg.reserve_ttl, "127.0.0.1", 6399, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, ok_hold);
+    EXPECT_NO_THROW(NotificationGateway(cfg, ok_engine, limiter, pool));
 }
 
 TEST_F(IdempotencyTest, ReserveGeneratesDistinctFencingTokensViaHookAndLru) {
@@ -2070,16 +2077,6 @@ TEST(LeaseMetricsTest, PrometheusExposesLeaseAndReclaimCountersAndValidatesMaxHo
     EXPECT_NE(prom.find("notification_lease_renewals_total " + std::to_string(r0 + 3)), std::string::npos);
     EXPECT_NE(prom.find("notification_lease_lost_total " + std::to_string(l0 + 1)), std::string::npos);
     EXPECT_NE(prom.find("notification_reclaim_deferred_total " + std::to_string(d0 + 2)), std::string::npos);
-
-    GatewayConfig bad;
-    bad.reserve_ttl = std::chrono::seconds(300);
-    bad.max_message_age = std::chrono::seconds(60);
-    bad.max_attempt_timeout = std::chrono::seconds(30);
-    bad.lease_max_hold = std::chrono::seconds(89);  // < 90
-    EXPECT_THROW(ValidateGatewayConfig(bad), std::invalid_argument);
-
-    bad.lease_max_hold = std::chrono::seconds(90);  // == 90
-    EXPECT_NO_THROW(ValidateGatewayConfig(bad));
 }
 
 TEST(LeaseStressTest, RealRedis_ConcurrentReserveConfirmReleaseWithFastHeartbeat) {
@@ -2127,4 +2124,33 @@ TEST(LeaseStressTest, RealRedis_ConcurrentReserveConfirmReleaseWithFastHeartbeat
 
     EXPECT_EQ(engine.LeaseTableSize(), 0u);
     EXPECT_EQ(engine.LeaseLostCount(), 0u);
+}
+
+TEST(LeaseLifecycleTest, ConfirmAndReleaseUnavailableUntrackLeaseImmediately) {
+    using namespace std::chrono_literals;
+
+    LeaseConfig lease_cfg;
+    lease_cfg.heartbeat = 0ms;
+    lease_cfg.max_hold = 30s;
+
+    // Unreachable Redis port -> ConfirmIfOwner & ReleaseIfOwner return UNAVAILABLE / false.
+    IdempotencyEngine engine(
+        1s, "127.0.0.1", 6399, RedisFallbackPolicy::FAIL_CLOSED,
+        IdempotencyEngine::DEFAULT_LRU_CAPACITY, RedisReconnectConfig{}, lease_cfg);
+
+    const std::string key = "idemp:tenant-b2:confirm-unavail";
+    const std::string token = "tok-b2-1";
+    engine.TrackLeaseForTesting(key, token);
+    ASSERT_EQ(engine.LeaseTableSize(), 1u);
+
+    EXPECT_EQ(engine.ConfirmIfOwner(key, token, 60s), ConfirmResult::UNAVAILABLE);
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
+
+    const std::string key2 = "idemp:tenant-b2:release-unavail";
+    const std::string token2 = "tok-b2-2";
+    engine.TrackLeaseForTesting(key2, token2);
+    ASSERT_EQ(engine.LeaseTableSize(), 1u);
+
+    EXPECT_FALSE(engine.ReleaseIfOwner(key2, token2));
+    EXPECT_EQ(engine.LeaseTableSize(), 0u);
 }
