@@ -33,10 +33,7 @@ jobs:
 
       - name: Enforce test-only EncryptWithFixedIv hook is not referenced in src/
         run: |
-          if grep -rn "EncryptWithFixedIv" src/ | grep -v "src/worker/DlqCrypto"; then
-            echo "ERROR: EncryptWithFixedIv* must only exist in src/worker/DlqCrypto.*"
-            exit 1
-          fi
+          ! grep -rn --exclude='DlqCrypto.*' EncryptWithFixedIv src/
 
       - name: Install system dependencies
         run: |
@@ -93,10 +90,7 @@ jobs:
 
       - name: Enforce test-only EncryptWithFixedIv hook is not referenced in src/
         run: |
-          if grep -rn "EncryptWithFixedIv" src/ | grep -v "src/worker/DlqCrypto"; then
-            echo "ERROR: EncryptWithFixedIv* must only exist in src/worker/DlqCrypto.*"
-            exit 1
-          fi
+          ! grep -rn --exclude='DlqCrypto.*' EncryptWithFixedIv src/
 
       - name: Install system dependencies
         run: |
