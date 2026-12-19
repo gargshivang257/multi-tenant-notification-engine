@@ -1,0 +1,133 @@
+#include "worker/DlqRecord.hpp"
+#include "worker/DlqSanitizer.hpp"
+
+#include <openssl/crypto.h>
+
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace dlq_record {
+namespace {
+
+void AppendU32Le(std::string& dst, uint32_t val) {
+    dst.push_back(static_cast<char>(val & 0xFFu));
+    dst.push_back(static_cast<char>((val >> 8) & 0xFFu));
+    dst.push_back(static_cast<char>((val >> 16) & 0xFFu));
+    dst.push_back(static_cast<char>((val >> 24) & 0xFFu));
+}
+
+void AppendU64Le(std::string& dst, uint64_t val) {
+    for (int shift = 0; shift < 64; shift += 8) {
+        dst.push_back(static_cast<char>((val >> shift) & 0xFFu));
+    }
+}
+
+void AppendLengthPrefixed(std::string& dst, std::string_view field) {
+    if (field.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        throw std::invalid_argument("Field exceeds 32-bit length prefix limit");
+    }
+    AppendU32Le(dst, static_cast<uint32_t>(field.size()));
+    dst.append(field);
+}
+
+bool ReadU32Le(std::string_view bytes, size_t& offset, uint32_t& out) noexcept {
+    if (offset > bytes.size() || bytes.size() - offset < 4) {
+        return false;
+    }
+    const auto b0 = static_cast<uint8_t>(bytes[offset]);
+    const auto b1 = static_cast<uint8_t>(bytes[offset + 1]);
+    const auto b2 = static_cast<uint8_t>(bytes[offset + 2]);
+    const auto b3 = static_cast<uint8_t>(bytes[offset + 3]);
+    out = static_cast<uint32_t>(b0) |
+          (static_cast<uint32_t>(b1) << 8) |
+          (static_cast<uint32_t>(b2) << 16) |
+          (static_cast<uint32_t>(b3) << 24);
+    offset += 4;
+    return true;
+}
+
+bool ReadLengthPrefixed(std::string_view bytes,
+                        size_t& offset,
+                        size_t max_len,
+                        std::string& out) noexcept {
+    uint32_t len = 0;
+    if (!ReadU32Le(bytes, offset, len)) {
+        return false;
+    }
+    const size_t len_sz = static_cast<size_t>(len);
+    const size_t remaining = bytes.size() - offset;
+    if (len_sz > max_len || len_sz > remaining) {
+        return false;
+    }
+    out.assign(bytes.data() + offset, len_sz);
+    offset += len_sz;
+    return true;
+}
+
+} // namespace
+
+std::string BuildAad(int32_t version,
+                     std::string_view kid,
+                     std::string_view tenant_id,
+                     std::string_view message_id,
+                     int64_t exp,
+                     std::string_view channel,
+                     std::string_view template_id,
+                     std::string_view idempotency_key) {
+    constexpr std::string_view kDomainTag = "dlq/v1";
+    const size_t total_size =
+        kDomainTag.size() + 4 + 8 +
+        (4 + kid.size()) +
+        (4 + tenant_id.size()) +
+        (4 + message_id.size()) +
+        (4 + channel.size()) +
+        (4 + template_id.size()) +
+        (4 + idempotency_key.size());
+
+    std::string aad;
+    aad.reserve(total_size);
+    aad.append(kDomainTag);
+    AppendU32Le(aad, static_cast<uint32_t>(version));
+    AppendLengthPrefixed(aad, kid);
+    AppendLengthPrefixed(aad, tenant_id);
+    AppendLengthPrefixed(aad, message_id);
+    AppendU64Le(aad, static_cast<uint64_t>(exp));
+    AppendLengthPrefixed(aad, channel);
+    AppendLengthPrefixed(aad, template_id);
+    AppendLengthPrefixed(aad, idempotency_key);
+    return aad;
+}
+
+namespace detail {
+
+std::string EncodeInnerPayload(std::string_view recipient, std::string_view body) {
+    constexpr size_t kMaxU32 = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+    if (recipient.size() > kMaxU32 || body.size() > kMaxU32) {
+        throw std::invalid_argument("Inner payload field exceeds 32-bit length limit");
+    }
+    std::string encoded;
+    encoded.reserve(8 + recipient.size() + body.size());
+    AppendLengthPrefixed(encoded, recipient);
+    AppendLengthPrefixed(encoded, body);
+    return encoded;
+}
+
+bool DecodeInnerPayload(std::string_view bytes, InnerPayload& out) {
+    out.recipient.clear();
+    out.body.clear();
+
+    size_t offset = 0;
+    if (!ReadLengthPrefixed(bytes, offset, kMaxRecordBytes, out.recipient) ||
+        !ReadLengthPrefixed(bytes, offset, kMaxBodyBytes, out.body) ||
+        offset != bytes.size()) {
+        out.recipient.clear();
+        out.body.clear();
+        return false;
+    }
+    return true;
+}
+
+} // namespace detail
+} // namespace dlq_record
