@@ -135,6 +135,51 @@ std::string BuildAad(int32_t version,
     return aad;
 }
 
+std::string EncodeEncrypted(const DlqRecordInput& input,
+                            const DlqCrypto& crypto,
+                            int64_t now_s,
+                            int64_t retention_s) {
+    if (retention_s <= 0) {
+        throw std::invalid_argument("DLQ retention_s must be positive");
+    }
+    if (now_s > 0 && retention_s > std::numeric_limits<int64_t>::max() - now_s) {
+        throw std::invalid_argument("DLQ expiration timestamp overflows int64_t");
+    }
+    if (input.body.size() > kMaxBodyBytes) {
+        throw std::invalid_argument("DLQ payload body exceeds kMaxBodyBytes");
+    }
+
+    const int64_t exp = now_s + retention_s;
+    std::string inner_pt = detail::EncodeInnerPayload(input.recipient, input.body);
+    struct PlaintextCleaner {
+        std::string& buf;
+        ~PlaintextCleaner() {
+            if (!buf.empty()) {
+                OPENSSL_cleanse(buf.data(), buf.size());
+                buf.clear();
+            }
+        }
+    } cleaner{inner_pt};
+
+    const std::string& kid = crypto.PrimaryKid();
+    const std::string aad = BuildAad(
+        kRecordVersion,
+        kid,
+        input.tenant_id,
+        input.message_id,
+        exp,
+        input.channel,
+        input.template_id,
+        input.idempotency_key);
+
+    const DlqEncryptedEnvelope env = crypto.Encrypt(inner_pt, aad);
+    std::string json = SerializeRecordJson(input, "encrypted", env.kid, exp, &env);
+    if (json.size() > kMaxRecordBytes) {
+        throw std::invalid_argument("Encoded encrypted DLQ record exceeds kMaxRecordBytes");
+    }
+    return json;
+}
+
 std::string EncodeRedacted(const DlqRecordInput& input) {
     std::string json = SerializeRecordJson(input, "redacted", "", 0, nullptr);
     if (json.size() > kMaxRecordBytes) {
