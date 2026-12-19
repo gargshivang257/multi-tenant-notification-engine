@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -360,4 +361,65 @@ TEST_F(DlqPersistenceTest, RealRedis_ReplayBypassesDoneDedupForwardsIdempotencyK
 
     pool.GetDlqManager().ClearForTesting();
     idempotency.DeleteKeyForTesting(dedup_key);
+}
+
+TEST_F(DlqPersistenceTest, Replay_DeliversOriginalBodyAndRecipient) {
+    ScopedLogSuppressor suppress;
+    const std::string tag = UniqueDlqTag();
+    const std::filesystem::path jsonl_path =
+        std::filesystem::temp_directory_path() / ("dlq_replay_orig_" + tag + ".jsonl");
+    std::error_code ec;
+    std::filesystem::remove(jsonl_path, ec);
+
+    auto provider = std::make_shared<ToggleableRecordingProvider>();
+    provider->SetFail(true); // Force retry exhaustion -> DLQ
+
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.max_retries = 2;
+    wp_cfg.retry_base_ms = 5.0;
+    wp_cfg.retry_max_ms = 10.0;
+    wp_cfg.circuit_breaker.failure_threshold = 100;
+    wp_cfg.dlq_fallback_path = jsonl_path.string();
+
+    WorkerPool pool(2, provider, wp_cfg);
+    pool.GetDlqManager().ClearForTesting();
+    pool.Start();
+
+    NotificationPayload msg{
+        "replay-orig-1",
+        "tenant-otp",
+        "+15551234567",
+        "SMS",
+        "Your OTP is 482910",
+        0,
+        std::chrono::steady_clock::now(),
+        "idem-orig-" + tag,
+        "otp_tpl"
+    };
+
+    ASSERT_TRUE(pool.EnqueuePayload(msg, true));
+
+    const auto dlq_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < dlq_deadline) {
+        if (pool.GetDlqManager().GetPersistedCount() >= 1u) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    ASSERT_EQ(pool.GetDlqManager().GetPersistedCount(), 1u);
+    ASSERT_TRUE(provider->Delivered().empty());
+
+    provider->SetFail(false);
+    EXPECT_EQ(pool.ReplayDlq(), 1u);
+
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    const auto delivered = provider->Delivered();
+    ASSERT_EQ(delivered.size(), 1u);
+    EXPECT_EQ(delivered[0].message_id, "replay-orig-1");
+    EXPECT_EQ(delivered[0].recipient, "+15551234567");
+    EXPECT_EQ(delivered[0].body, "Your OTP is 482910");
+
+    std::filesystem::remove(jsonl_path, ec);
 }
