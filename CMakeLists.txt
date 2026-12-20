@@ -64,6 +64,7 @@ add_library(gateway_lib STATIC
     src/worker/WorkerPool.cpp
     src/worker/DlqCrypto.cpp
     src/worker/DlqRecord.cpp
+    src/worker/DlqKeyLoader.cpp
     src/worker/DlqManager.cpp
     src/providers/MockProvider.cpp
     src/providers/CircuitBreaker.cpp
