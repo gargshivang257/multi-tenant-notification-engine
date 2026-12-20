@@ -35,6 +35,10 @@ jobs:
         run: |
           ! grep -rn --exclude='DlqCrypto.*' EncryptWithFixedIv src/
 
+      - name: Enforce no DLQ key is read from argv in src/
+        run: |
+          ! grep -rn -- "--dlq-key" src/ | grep -v 'arg == "--dlq-key" || arg.rfind("--dlq-key=", 0) == 0'
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -51,6 +55,17 @@ jobs:
 
       - name: Run unit tests
         run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke test encrypted DLQ startup fails without key
+        run: |
+          set +e
+          ./build/notification_engine --dlq-body-mode encrypted > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+          grep -q "DLQ_ENCRYPTION_KEY" dlq_smoke_stderr.txt
+          rm -f dlq_smoke_stderr.txt
 
   sanitizers:
     name: Sanitizer (${{ matrix.name }})
@@ -91,6 +106,10 @@ jobs:
       - name: Enforce test-only EncryptWithFixedIv hook is not referenced in src/
         run: |
           ! grep -rn --exclude='DlqCrypto.*' EncryptWithFixedIv src/
+
+      - name: Enforce no DLQ key is read from argv in src/
+        run: |
+          ! grep -rn -- "--dlq-key" src/ | grep -v 'arg == "--dlq-key" || arg.rfind("--dlq-key=", 0) == 0'
 
       - name: Install system dependencies
         run: |
