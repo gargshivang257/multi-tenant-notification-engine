@@ -71,12 +71,31 @@ bool ReadLengthPrefixed(std::string_view bytes,
     return true;
 }
 
-std::string SerializeRecordJson(const DlqRecordInput& input,
-                                std::string_view mode,
+std::string_view TruncateToCap(std::string_view s,
+                               size_t max_bytes,
+                               bool& truncated) noexcept {
+    if (s.size() <= max_bytes) {
+        return s;
+    }
+    truncated = true;
+    return s.substr(0, max_bytes);
+}
+
+std::string SerializeRecordJson(std::string_view mode,
                                 std::string_view kid,
                                 int64_t exp,
+                                std::string_view tenant_id,
+                                std::string_view message_id,
+                                std::string_view channel,
+                                std::string_view template_id,
+                                std::string_view idempotency_key,
+                                std::string_view masked_recipient,
+                                std::string_view error_detail,
+                                std::string_view category,
+                                int32_t attempt_count,
+                                int64_t timestamp_ms,
+                                bool truncated,
                                 const DlqEncryptedEnvelope* envelope) {
-    const std::string masked_recipient = DlqSanitizer::MaskRecipient(input.recipient);
     std::ostringstream json;
     json.imbue(std::locale::classic());
     json << "{"
@@ -86,16 +105,19 @@ std::string SerializeRecordJson(const DlqRecordInput& input,
         json << "\"kid\": \"" << DlqSanitizer::EscapeJson(kid) << "\", "
              << "\"exp\": " << exp << ", ";
     }
-    json << "\"tenant_id\": \"" << DlqSanitizer::EscapeJson(input.tenant_id) << "\", "
-         << "\"message_id\": \"" << DlqSanitizer::EscapeJson(input.message_id) << "\", "
-         << "\"channel\": \"" << DlqSanitizer::EscapeJson(input.channel) << "\", "
-         << "\"template_id\": \"" << DlqSanitizer::EscapeJson(input.template_id) << "\", "
-         << "\"idempotency_key\": \"" << DlqSanitizer::EscapeJson(input.idempotency_key) << "\", "
+    json << "\"tenant_id\": \"" << DlqSanitizer::EscapeJson(tenant_id) << "\", "
+         << "\"message_id\": \"" << DlqSanitizer::EscapeJson(message_id) << "\", "
+         << "\"channel\": \"" << DlqSanitizer::EscapeJson(channel) << "\", "
+         << "\"template_id\": \"" << DlqSanitizer::EscapeJson(template_id) << "\", "
+         << "\"idempotency_key\": \"" << DlqSanitizer::EscapeJson(idempotency_key) << "\", "
          << "\"recipient\": \"" << DlqSanitizer::EscapeJson(masked_recipient) << "\", "
-         << "\"error\": \"" << DlqSanitizer::EscapeJson(input.error_detail) << "\", "
-         << "\"category\": \"" << DlqSanitizer::EscapeJson(input.category) << "\", "
-         << "\"attempt_count\": " << input.attempt_count << ", "
-         << "\"timestamp\": " << input.timestamp_ms;
+         << "\"error\": \"" << DlqSanitizer::EscapeJson(error_detail) << "\", "
+         << "\"category\": \"" << DlqSanitizer::EscapeJson(category) << "\", "
+         << "\"attempt_count\": " << attempt_count << ", "
+         << "\"timestamp\": " << timestamp_ms;
+    if (truncated) {
+        json << ", \"truncated\": true";
+    }
     if (envelope != nullptr) {
         json << ", \"iv\": \"" << DlqSanitizer::EscapeJson(envelope->iv_hex) << "\", "
              << "\"ct\": \"" << DlqSanitizer::EscapeJson(envelope->ciphertext_hex) << "\"";
@@ -555,7 +577,11 @@ std::string BuildAad(int32_t version,
 std::string EncodeEncrypted(const DlqRecordInput& input,
                             const DlqCrypto& crypto,
                             int64_t now_s,
-                            int64_t retention_s) {
+                            int64_t retention_s,
+                            bool* was_truncated) {
+    if (was_truncated != nullptr) {
+        *was_truncated = false;
+    }
     if (retention_s <= 0) {
         throw std::invalid_argument("DLQ retention_s must be positive");
     }
@@ -605,19 +631,80 @@ std::string EncodeEncrypted(const DlqRecordInput& input,
         input.idempotency_key);
 
     const DlqEncryptedEnvelope env = crypto.Encrypt(inner_pt, aad);
-    std::string json = SerializeRecordJson(input, "encrypted", env.kid, exp, &env);
+
+    bool truncated = false;
+    const std::string masked_recipient = DlqSanitizer::MaskRecipient(input.recipient);
+    const std::string_view capped_masked =
+        TruncateToCap(masked_recipient, kMaxRecipientBytes, truncated);
+    const std::string_view capped_error =
+        TruncateToCap(input.error_detail, kMaxErrorDetailBytes, truncated);
+    const std::string_view capped_category =
+        TruncateToCap(input.category, kMaxIdFieldBytes, truncated);
+
+    std::string json = SerializeRecordJson(
+        "encrypted",
+        env.kid,
+        exp,
+        input.tenant_id,
+        input.message_id,
+        input.channel,
+        input.template_id,
+        input.idempotency_key,
+        capped_masked,
+        capped_error,
+        capped_category,
+        input.attempt_count,
+        input.timestamp_ms,
+        truncated,
+        &env);
     if (json.size() > kMaxRecordBytes) {
         throw std::invalid_argument("Encoded encrypted DLQ record exceeds kMaxRecordBytes");
+    }
+    if (was_truncated != nullptr) {
+        *was_truncated = truncated;
     }
     return json;
 }
 
-std::string EncodeRedacted(const DlqRecordInput& input) {
-    std::string json = SerializeRecordJson(input, "redacted", "", 0, nullptr);
-    if (json.size() > kMaxRecordBytes) {
-        throw std::invalid_argument("Encoded redacted DLQ record exceeds kMaxRecordBytes");
+std::string EncodeRedacted(const DlqRecordInput& input, bool* was_truncated) {
+    bool truncated = false;
+    const std::string masked_recipient = DlqSanitizer::MaskRecipient(input.recipient);
+    const std::string_view capped_tenant =
+        TruncateToCap(input.tenant_id, kMaxIdFieldBytes, truncated);
+    const std::string_view capped_msg =
+        TruncateToCap(input.message_id, kMaxIdFieldBytes, truncated);
+    const std::string_view capped_channel =
+        TruncateToCap(input.channel, kMaxIdFieldBytes, truncated);
+    const std::string_view capped_tpl =
+        TruncateToCap(input.template_id, kMaxIdFieldBytes, truncated);
+    const std::string_view capped_idem =
+        TruncateToCap(input.idempotency_key, kMaxIdFieldBytes, truncated);
+    const std::string_view capped_masked =
+        TruncateToCap(masked_recipient, kMaxRecipientBytes, truncated);
+    const std::string_view capped_error =
+        TruncateToCap(input.error_detail, kMaxErrorDetailBytes, truncated);
+    const std::string_view capped_category =
+        TruncateToCap(input.category, kMaxIdFieldBytes, truncated);
+
+    if (was_truncated != nullptr) {
+        *was_truncated = truncated;
     }
-    return json;
+    return SerializeRecordJson(
+        "redacted",
+        "",
+        0,
+        capped_tenant,
+        capped_msg,
+        capped_channel,
+        capped_tpl,
+        capped_idem,
+        capped_masked,
+        capped_error,
+        capped_category,
+        input.attempt_count,
+        input.timestamp_ms,
+        truncated,
+        nullptr);
 }
 
 DlqDecodeResult DecodeForReplay(std::string_view record_json,

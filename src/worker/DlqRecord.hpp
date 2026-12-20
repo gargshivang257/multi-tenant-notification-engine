@@ -15,6 +15,7 @@ inline constexpr size_t kMaxBodyBytes = 1024 * 1024;
 inline constexpr size_t kMaxRecordBytes = 4 * 1024 * 1024;
 inline constexpr size_t kMaxRecipientBytes = 512;
 inline constexpr size_t kMaxIdFieldBytes = 256;
+inline constexpr size_t kMaxErrorDetailBytes = 1024;
 
 enum class DlqBodyMode {
     ENCRYPTED,
@@ -75,9 +76,11 @@ std::string BuildAad(int32_t version,
 std::string EncodeEncrypted(const DlqRecordInput& input,
                             const DlqCrypto& crypto,
                             int64_t now_s,
-                            int64_t retention_s);
+                            int64_t retention_s,
+                            bool* was_truncated = nullptr);
 
-std::string EncodeRedacted(const DlqRecordInput& input);
+std::string EncodeRedacted(const DlqRecordInput& input,
+                           bool* was_truncated = nullptr);
 
 DlqDecodeResult DecodeForReplay(std::string_view record_json,
                                 const DlqCrypto* crypto,
