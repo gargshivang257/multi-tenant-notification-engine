@@ -280,9 +280,6 @@ std::shared_ptr<const DlqCrypto> LoadDlqCryptoFromEnv(
 
     ScopedSensitiveString primary_hex;
     if (has_key) {
-        if (key_env->empty()) {
-            throw std::invalid_argument("DLQ_ENCRYPTION_KEY must not be empty");
-        }
         primary_hex.value = std::move(*key_env);
     } else {
         primary_hex.value = ReadKeyFromFile(*file_env);

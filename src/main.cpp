@@ -36,7 +36,8 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
         if (arg == "--dlq-key" || arg.rfind("--dlq-key=", 0) == 0) {
-            std::cerr << "Error: keys must come from env or file\n";
+            std::cerr << "Error: keys must come from env or file; any key passed on the "
+                         "command line must be treated as compromised and rotated\n";
             return 1;
         }
     }
@@ -92,8 +93,8 @@ int main(int argc, char* argv[]) {
                 dlq_stream = std::string(*val);
             } else if (matches_flag(arg, "--dlq-file")) {
                 auto val = extract_flag_value(i, arg, "--dlq-file");
-                if (!val.has_value()) {
-                    std::cerr << "Error: --dlq-file requires a value\n";
+                if (!val.has_value() || val->empty()) {
+                    std::cerr << "Error: --dlq-file requires a non-empty value\n";
                     return 1;
                 }
                 dlq_file = std::string(*val);
@@ -122,7 +123,8 @@ int main(int argc, char* argv[]) {
                 }
                 dlq_retention_seconds = ParseDlqRetentionHours(*val);
             } else if (arg.rfind("--dlq-", 0) == 0) {
-                std::cerr << "Error: unrecognized DLQ flag: " << arg << "\n";
+                const std::string_view flag_only = arg.substr(0, arg.find('='));
+                std::cerr << "Error: unrecognized DLQ flag: " << flag_only << "\n";
                 return 1;
             }
         }
