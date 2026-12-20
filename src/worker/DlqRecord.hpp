@@ -13,6 +13,8 @@ namespace dlq_record {
 inline constexpr int32_t kRecordVersion = 1;
 inline constexpr size_t kMaxBodyBytes = 1024 * 1024;
 inline constexpr size_t kMaxRecordBytes = 4 * 1024 * 1024;
+inline constexpr size_t kMaxRecipientBytes = 512;
+inline constexpr size_t kMaxIdFieldBytes = 256;
 
 enum class DlqDecodeStatus {
     OK,

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <locale>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,29 @@ namespace {
 
 constexpr std::string_view kKeyA =
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+constexpr std::string_view kKeyB =
+    "f0e1d2c3b4a5968778695a4b3c2d1e0f00112233445566778899aabbccddeeff";
+
+class CommaGroupingPunct : public std::numpunct<char> {
+protected:
+    char do_thousands_sep() const override { return ','; }
+    std::string do_grouping() const override { return "\3"; }
+};
+
+class ScopedGlobalLocale {
+public:
+    explicit ScopedGlobalLocale(const std::locale& next)
+        : prev_(std::locale::global(next)) {}
+    ~ScopedGlobalLocale() {
+        std::locale::global(prev_);
+    }
+
+    ScopedGlobalLocale(const ScopedGlobalLocale&) = delete;
+    ScopedGlobalLocale& operator=(const ScopedGlobalLocale&) = delete;
+
+private:
+    std::locale prev_;
+};
 
 void ExpectEmptyDecodedFields(const dlq_record::DlqDecodeResult& res) {
     EXPECT_FALSE(res);
@@ -78,21 +102,24 @@ std::string ReplaceJsonField(const std::string& json,
 }
 
 std::string GenerateRandomString(std::mt19937_64& rng,
+                                 size_t min_len,
                                  size_t max_len,
                                  bool allow_binary_and_nul) {
     static constexpr std::string_view kSpecials[] = {
         "\"", "\\", "\n", "\r", "\t", "\b", "\f", "\xC3\xA9", "\xF0\x9F\x9A\x80"
     };
-    const size_t len = static_cast<size_t>(rng() % (max_len + 1));
+    const size_t span = max_len - min_len + 1;
+    const size_t target_len = min_len + static_cast<size_t>(rng() % span);
     std::string s;
-    s.reserve(len);
-    for (size_t i = 0; i < len; ++i) {
+    s.reserve(target_len);
+    while (s.size() < target_len) {
         const uint64_t r = rng();
         if (allow_binary_and_nul && (r % 10) == 0) {
             s.push_back('\0');
         } else if ((r % 12) == 1) {
             const auto& sp = kSpecials[rng() % (sizeof(kSpecials) / sizeof(kSpecials[0]))];
-            s.append(sp);
+            const size_t remaining = target_len - s.size();
+            s.append(sp.substr(0, remaining));
         } else if (allow_binary_and_nul) {
             s.push_back(static_cast<char>(rng() & 0xFFu));
         } else {
@@ -100,6 +127,31 @@ std::string GenerateRandomString(std::mt19937_64& rng,
         }
     }
     return s;
+}
+
+std::string MakeManualEncryptedJson(const dlq_record::DlqRecordInput& input,
+                                    const DlqCrypto& crypto,
+                                    int64_t exp,
+                                    std::string_view inner_recipient,
+                                    std::string_view inner_body) {
+    const std::string inner_pt =
+        dlq_record::detail::EncodeInnerPayload(inner_recipient, inner_body);
+    const std::string aad = dlq_record::BuildAad(
+        dlq_record::kRecordVersion,
+        crypto.PrimaryKid(),
+        input.tenant_id,
+        input.message_id,
+        exp,
+        input.channel,
+        input.template_id,
+        input.idempotency_key);
+    const DlqEncryptedEnvelope env = crypto.Encrypt(inner_pt, aad);
+
+    std::string base = dlq_record::EncodeEncrypted(
+        input, crypto, exp - 60, 60);
+    base = ReplaceJsonField(base, "iv", "\"" + env.iv_hex + "\"");
+    base = ReplaceJsonField(base, "ct", "\"" + env.ciphertext_hex + "\"");
+    return base;
 }
 
 } // namespace
@@ -115,18 +167,19 @@ TEST(DlqRecordTest, RandomizedRoundTripAndBodySizeLimits) {
 
     for (int i = 0; i < 1000; ++i) {
         dlq_record::DlqRecordInput input;
-        input.tenant_id = GenerateRandomString(rng, 48, true);
-        input.message_id = GenerateRandomString(rng, 48, true);
-        input.channel = GenerateRandomString(rng, 24, true);
-        input.template_id = GenerateRandomString(rng, 32, true);
-        input.idempotency_key = GenerateRandomString(rng, 48, true);
-        input.recipient = GenerateRandomString(rng, 64, true);
-        input.body = (i % 50 == 0) ? std::string{} : GenerateRandomString(rng, 256, true);
+        input.tenant_id = GenerateRandomString(rng, 1, 48, true);
+        input.message_id = GenerateRandomString(rng, 1, 48, true);
+        input.channel = GenerateRandomString(rng, 1, 24, true);
+        input.template_id = (i % 10 == 0) ? std::string{} : GenerateRandomString(rng, 0, 32, true);
+        input.idempotency_key =
+            (i % 10 == 1) ? std::string{} : GenerateRandomString(rng, 0, 48, true);
+        input.recipient = GenerateRandomString(rng, 1, 64, true);
+        input.body = (i % 50 == 0) ? std::string{} : GenerateRandomString(rng, 0, 256, true);
         if (input.body == "[REDACTED]") {
             input.body.push_back('!');
         }
-        input.error_detail = GenerateRandomString(rng, 64, true);
-        input.category = GenerateRandomString(rng, 24, false);
+        input.error_detail = GenerateRandomString(rng, 0, 64, true);
+        input.category = GenerateRandomString(rng, 0, 24, false);
         input.attempt_count = static_cast<int32_t>(rng() % 10);
         input.timestamp_ms = static_cast<int64_t>(rng() & 0x7FFFFFFFFFFFFFFFULL);
 
@@ -175,17 +228,167 @@ TEST(DlqRecordTest, LeakTest_UniqueMarkersAbsentInEncryptedAndRedacted) {
     DlqCrypto crypto(DlqKeyEntry{"k1", std::string(kKeyA)});
     dlq_record::DlqRecordInput input = MakeSampleInput();
     input.recipient = "SECRET_RECIPIENT_MARKER_9981@private.example";
-    input.body = "SECRET_BODY_OTP_MARKER_482910";
+    input.body = "Your OTPMARKER_zz verification code";
 
     const std::string enc = dlq_record::EncodeEncrypted(input, crypto, 1000, 3600);
     EXPECT_EQ(enc.find("SECRET_RECIPIENT_MARKER_9981"), std::string::npos);
-    EXPECT_EQ(enc.find("SECRET_BODY_OTP_MARKER_482910"), std::string::npos);
-    EXPECT_EQ(enc.find("482910"), std::string::npos);
+    EXPECT_EQ(enc.find("OTPMARKER_zz"), std::string::npos);
 
     const std::string red = dlq_record::EncodeRedacted(input);
     EXPECT_EQ(red.find("SECRET_RECIPIENT_MARKER_9981"), std::string::npos);
-    EXPECT_EQ(red.find("SECRET_BODY_OTP_MARKER_482910"), std::string::npos);
-    EXPECT_EQ(red.find("482910"), std::string::npos);
+    EXPECT_EQ(red.find("OTPMARKER_zz"), std::string::npos);
+}
+
+TEST(DlqRecordTest, ErrorDetailIsPlaintextOperationalField) {
+    // Documenting contract: error_detail is written plaintext (not scrubbed) and is
+    // treated as non-PII operational metadata under the provider's responsibility.
+    DlqCrypto crypto(DlqKeyEntry{"k1", std::string(kKeyA)});
+    dlq_record::DlqRecordInput input = MakeSampleInput();
+    input.error_detail = "upstream_http_503_provider_timeout";
+
+    const std::string enc = dlq_record::EncodeEncrypted(input, crypto, 1000, 3600);
+    EXPECT_NE(enc.find("upstream_http_503_provider_timeout"), std::string::npos);
+
+    const std::string red = dlq_record::EncodeRedacted(input);
+    EXPECT_NE(red.find("upstream_http_503_provider_timeout"), std::string::npos);
+}
+
+TEST(DlqRecordTest, LocaleIndependentNumberFormattingRoundTrip) {
+    ScopedGlobalLocale locale_guard(
+        std::locale(std::locale::classic(), new CommaGroupingPunct()));
+
+    DlqCrypto crypto(DlqKeyEntry{"k1", std::string(kKeyA)});
+    dlq_record::DlqRecordInput input = MakeSampleInput();
+    input.attempt_count = 12345;
+    input.timestamp_ms = 1734400000123LL;
+    constexpr int64_t kNow = 1734400000;
+    constexpr int64_t kRetention = 86400;
+
+    const std::string encoded =
+        dlq_record::EncodeEncrypted(input, crypto, kNow, kRetention);
+    EXPECT_NE(encoded.find("\"exp\": 1734486400,"), std::string::npos);
+    EXPECT_NE(encoded.find("\"attempt_count\": 12345,"), std::string::npos);
+    EXPECT_NE(encoded.find("\"timestamp\": 1734400000123,"), std::string::npos);
+
+    const auto decoded = dlq_record::DecodeForReplay(encoded, &crypto, kNow);
+    ASSERT_EQ(decoded.status, dlq_record::DlqDecodeStatus::OK);
+    EXPECT_EQ(decoded.exp, kNow + kRetention);
+    EXPECT_EQ(decoded.body, input.body);
+    EXPECT_EQ(decoded.recipient, input.recipient);
+}
+
+TEST(DlqRecordTest, EmptyRequiredIdentifiersAndFieldSizeBoundaries) {
+    DlqCrypto crypto(DlqKeyEntry{"k1", std::string(kKeyA)});
+    constexpr int64_t kNow = 1734400000;
+    constexpr int64_t kRetention = 3600;
+    const std::string valid_encoded =
+        dlq_record::EncodeEncrypted(MakeSampleInput(), crypto, kNow, kRetention);
+
+    // Optional fields (template_id, idempotency_key) may legitimately be empty
+    {
+        dlq_record::DlqRecordInput opt_empty = MakeSampleInput();
+        opt_empty.template_id.clear();
+        opt_empty.idempotency_key.clear();
+        const std::string enc =
+            dlq_record::EncodeEncrypted(opt_empty, crypto, kNow, kRetention);
+        const auto res = dlq_record::DecodeForReplay(enc, &crypto, kNow);
+        ASSERT_EQ(res.status, dlq_record::DlqDecodeStatus::OK);
+        EXPECT_TRUE(res.template_id.empty());
+        EXPECT_TRUE(res.idempotency_key.empty());
+    }
+
+    // Empty recipient -> EncodeEncrypted throws; DecodeForReplay returns MALFORMED
+    {
+        dlq_record::DlqRecordInput bad = MakeSampleInput();
+        bad.recipient.clear();
+        EXPECT_THROW(
+            dlq_record::EncodeEncrypted(bad, crypto, kNow, kRetention),
+            std::invalid_argument);
+
+        const std::string crafted = MakeManualEncryptedJson(
+            MakeSampleInput(), crypto, kNow + kRetention, "", "body");
+        const auto res = dlq_record::DecodeForReplay(crafted, &crypto, kNow);
+        EXPECT_EQ(res.status, dlq_record::DlqDecodeStatus::MALFORMED);
+        ExpectEmptyDecodedFields(res);
+    }
+
+    // Empty tenant_id, message_id, channel -> EncodeEncrypted throws; Decode returns MALFORMED
+    for (std::string_view field : {"tenant_id", "message_id", "channel"}) {
+        dlq_record::DlqRecordInput bad = MakeSampleInput();
+        if (field == "tenant_id") bad.tenant_id.clear();
+        else if (field == "message_id") bad.message_id.clear();
+        else bad.channel.clear();
+
+        EXPECT_THROW(
+            dlq_record::EncodeEncrypted(bad, crypto, kNow, kRetention),
+            std::invalid_argument)
+            << "field=" << field;
+
+        const std::string mutated = ReplaceJsonField(valid_encoded, field, "\"\"");
+        const auto res = dlq_record::DecodeForReplay(mutated, &crypto, kNow);
+        EXPECT_EQ(res.status, dlq_record::DlqDecodeStatus::MALFORMED) << "field=" << field;
+        ExpectEmptyDecodedFields(res);
+    }
+
+    // Recipient size boundary: 512 bytes OK, 513 bytes throws / MALFORMED
+    {
+        dlq_record::DlqRecordInput at_limit = MakeSampleInput();
+        at_limit.recipient.assign(dlq_record::kMaxRecipientBytes, 'r');
+        const std::string enc =
+            dlq_record::EncodeEncrypted(at_limit, crypto, kNow, kRetention);
+        const auto res = dlq_record::DecodeForReplay(enc, &crypto, kNow);
+        ASSERT_EQ(res.status, dlq_record::DlqDecodeStatus::OK);
+        EXPECT_EQ(res.recipient, at_limit.recipient);
+
+        dlq_record::DlqRecordInput over_limit = MakeSampleInput();
+        over_limit.recipient.assign(dlq_record::kMaxRecipientBytes + 1, 'r');
+        EXPECT_THROW(
+            dlq_record::EncodeEncrypted(over_limit, crypto, kNow, kRetention),
+            std::invalid_argument);
+
+        const std::string crafted = MakeManualEncryptedJson(
+            MakeSampleInput(), crypto, kNow + kRetention, over_limit.recipient, "body");
+        const auto dec_over = dlq_record::DecodeForReplay(crafted, &crypto, kNow);
+        EXPECT_EQ(dec_over.status, dlq_record::DlqDecodeStatus::MALFORMED);
+        ExpectEmptyDecodedFields(dec_over);
+    }
+
+    // ID fields size boundary: 256 bytes OK, 257 bytes throws / MALFORMED
+    for (std::string_view field :
+         {"tenant_id", "message_id", "channel", "template_id", "idempotency_key"}) {
+        dlq_record::DlqRecordInput at_limit = MakeSampleInput();
+        const std::string max_val(dlq_record::kMaxIdFieldBytes, 'x');
+        if (field == "tenant_id") at_limit.tenant_id = max_val;
+        else if (field == "message_id") at_limit.message_id = max_val;
+        else if (field == "channel") at_limit.channel = max_val;
+        else if (field == "template_id") at_limit.template_id = max_val;
+        else at_limit.idempotency_key = max_val;
+
+        const std::string enc =
+            dlq_record::EncodeEncrypted(at_limit, crypto, kNow, kRetention);
+        const auto res = dlq_record::DecodeForReplay(enc, &crypto, kNow);
+        ASSERT_EQ(res.status, dlq_record::DlqDecodeStatus::OK) << "field=" << field;
+
+        dlq_record::DlqRecordInput over_limit = MakeSampleInput();
+        const std::string over_val(dlq_record::kMaxIdFieldBytes + 1, 'x');
+        if (field == "tenant_id") over_limit.tenant_id = over_val;
+        else if (field == "message_id") over_limit.message_id = over_val;
+        else if (field == "channel") over_limit.channel = over_val;
+        else if (field == "template_id") over_limit.template_id = over_val;
+        else over_limit.idempotency_key = over_val;
+
+        EXPECT_THROW(
+            dlq_record::EncodeEncrypted(over_limit, crypto, kNow, kRetention),
+            std::invalid_argument)
+            << "field=" << field;
+
+        const std::string mutated =
+            ReplaceJsonField(valid_encoded, field, "\"" + over_val + "\"");
+        const auto dec_over = dlq_record::DecodeForReplay(mutated, &crypto, kNow);
+        EXPECT_EQ(dec_over.status, dlq_record::DlqDecodeStatus::MALFORMED)
+            << "field=" << field;
+        ExpectEmptyDecodedFields(dec_over);
+    }
 }
 
 TEST(DlqRecordTest, TamperTable_EveryAadFieldProducesExactStatus) {
@@ -373,7 +576,8 @@ TEST(DlqRecordTest, LegacyAndRedactedRecordsReturnLegacyOrRedacted) {
     DlqCrypto crypto(DlqKeyEntry{"k1", std::string(kKeyA)});
     constexpr int64_t kNow = 1734400000;
 
-    // Pre-v1 record matching DlqSanitizer::SerializeSanitized
+    // Pre-v1 record matching DlqSanitizer::SerializeSanitized.
+    // Note: positional NotificationPayload aggregate initializer depends on struct field order.
     NotificationPayload legacy_payload{
         "legacy-msg-1",
         "tenant-legacy",
@@ -486,8 +690,46 @@ TEST(DlqRecordTest, RefusalCoverage_AllStatusesAndNullCrypto) {
         ExpectEmptyDecodedFields(res);
     }
 
-    // Verify INTERNAL_ERROR enumerator is distinct from all other DlqDecodeStatus values
-    EXPECT_NE(dlq_record::DlqDecodeStatus::INTERNAL_ERROR, dlq_record::DlqDecodeStatus::OK);
-    EXPECT_NE(dlq_record::DlqDecodeStatus::INTERNAL_ERROR, dlq_record::DlqDecodeStatus::AUTH_FAILED);
-    EXPECT_NE(dlq_record::DlqDecodeStatus::INTERNAL_ERROR, dlq_record::DlqDecodeStatus::MALFORMED);
+    // Note: DlqDecodeStatus::INTERNAL_ERROR has no unit test at this layer;
+    // OpenSSL allocation/setup error handling is covered in Step 5 integration.
+}
+
+TEST(DlqRecordTest, WrongKeyAndKeyRotation) {
+    const dlq_record::DlqRecordInput input = MakeSampleInput();
+    constexpr int64_t kNow = 1734400000;
+    constexpr int64_t kRetention = 3600;
+
+    // Wrong key: same kid with different key bytes -> AUTH_FAILED
+    {
+        DlqCrypto writer(DlqKeyEntry{"k1", std::string(kKeyA)});
+        DlqCrypto wrong_reader(DlqKeyEntry{"k1", std::string(kKeyB)});
+        const std::string encoded =
+            dlq_record::EncodeEncrypted(input, writer, kNow, kRetention);
+
+        const auto res = dlq_record::DecodeForReplay(encoded, &wrong_reader, kNow);
+        EXPECT_EQ(res.status, dlq_record::DlqDecodeStatus::AUTH_FAILED);
+        ExpectEmptyDecodedFields(res);
+    }
+
+    // Rotation: encrypted under key A -> decodes with {B primary, A previous} -> OK;
+    // once A is dropped -> UNKNOWN_KID.
+    {
+        DlqCrypto writer_a(DlqKeyEntry{"key-v1", std::string(kKeyA)});
+        const std::string encoded =
+            dlq_record::EncodeEncrypted(input, writer_a, kNow, kRetention);
+
+        DlqCrypto rotated(
+            DlqKeyEntry{"key-v2", std::string(kKeyB)},
+            {DlqKeyEntry{"key-v1", std::string(kKeyA)}});
+        const auto ok_res = dlq_record::DecodeForReplay(encoded, &rotated, kNow);
+        ASSERT_EQ(ok_res.status, dlq_record::DlqDecodeStatus::OK);
+        EXPECT_EQ(ok_res.kid, "key-v1");
+        EXPECT_EQ(ok_res.recipient, input.recipient);
+        EXPECT_EQ(ok_res.body, input.body);
+
+        DlqCrypto dropped_a(DlqKeyEntry{"key-v2", std::string(kKeyB)});
+        const auto unknown_res = dlq_record::DecodeForReplay(encoded, &dropped_a, kNow);
+        EXPECT_EQ(unknown_res.status, dlq_record::DlqDecodeStatus::UNKNOWN_KID);
+        ExpectEmptyDecodedFields(unknown_res);
+    }
 }

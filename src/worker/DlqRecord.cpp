@@ -5,9 +5,11 @@
 
 #include <charconv>
 #include <limits>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 #include <string>
 #include <string_view>
 
@@ -76,6 +78,7 @@ std::string SerializeRecordJson(const DlqRecordInput& input,
                                 const DlqEncryptedEnvelope* envelope) {
     const std::string masked_recipient = DlqSanitizer::MaskRecipient(input.recipient);
     std::ostringstream json;
+    json.imbue(std::locale::classic());
     json << "{"
          << "\"v\": " << kRecordVersion << ", "
          << "\"mode\": \"" << DlqSanitizer::EscapeJson(mode) << "\", ";
@@ -559,6 +562,21 @@ std::string EncodeEncrypted(const DlqRecordInput& input,
     if (now_s > 0 && retention_s > std::numeric_limits<int64_t>::max() - now_s) {
         throw std::invalid_argument("DLQ expiration timestamp overflows int64_t");
     }
+    if (input.recipient.empty() || input.recipient.size() > kMaxRecipientBytes) {
+        throw std::invalid_argument(
+            "DLQ recipient must be 1..kMaxRecipientBytes bytes");
+    }
+    if (input.tenant_id.empty() || input.tenant_id.size() > kMaxIdFieldBytes ||
+        input.message_id.empty() || input.message_id.size() > kMaxIdFieldBytes ||
+        input.channel.empty() || input.channel.size() > kMaxIdFieldBytes) {
+        throw std::invalid_argument(
+            "DLQ tenant_id, message_id, and channel must be 1..kMaxIdFieldBytes bytes");
+    }
+    if (input.template_id.size() > kMaxIdFieldBytes ||
+        input.idempotency_key.size() > kMaxIdFieldBytes) {
+        throw std::invalid_argument(
+            "DLQ template_id and idempotency_key must not exceed kMaxIdFieldBytes");
+    }
     if (input.body.size() > kMaxBodyBytes) {
         throw std::invalid_argument("DLQ payload body exceeds kMaxBodyBytes");
     }
@@ -637,7 +655,14 @@ DlqDecodeResult DecodeForReplay(std::string_view record_json,
     if (!parsed.has_kid || !parsed.has_exp || !parsed.has_tenant_id ||
         !parsed.has_message_id || !parsed.has_channel || !parsed.has_template_id ||
         !parsed.has_idempotency_key || !parsed.has_iv || !parsed.has_ct ||
-        parsed.kid.empty() || parsed.iv.empty() || parsed.ct.empty()) {
+        parsed.kid.empty() || parsed.iv.empty() || parsed.ct.empty() ||
+        parsed.tenant_id.empty() || parsed.message_id.empty() ||
+        parsed.channel.empty() ||
+        parsed.tenant_id.size() > kMaxIdFieldBytes ||
+        parsed.message_id.size() > kMaxIdFieldBytes ||
+        parsed.channel.size() > kMaxIdFieldBytes ||
+        parsed.template_id.size() > kMaxIdFieldBytes ||
+        parsed.idempotency_key.size() > kMaxIdFieldBytes) {
         return {DlqDecodeStatus::MALFORMED};
     }
 
@@ -696,6 +721,14 @@ DlqDecodeResult DecodeForReplay(std::string_view record_json,
         return {DlqDecodeStatus::MALFORMED};
     }
 
+    if (inner.recipient.empty()) {
+        if (!inner.body.empty()) {
+            OPENSSL_cleanse(inner.body.data(), inner.body.size());
+            inner.body.clear();
+        }
+        return {DlqDecodeStatus::MALFORMED};
+    }
+
     if (inner.body == "[REDACTED]") {
         if (!inner.recipient.empty()) {
             OPENSSL_cleanse(inner.recipient.data(), inner.recipient.size());
@@ -739,7 +772,7 @@ bool DecodeInnerPayload(std::string_view bytes, InnerPayload& out) {
     out.body.clear();
 
     size_t offset = 0;
-    if (!ReadLengthPrefixed(bytes, offset, kMaxRecordBytes, out.recipient) ||
+    if (!ReadLengthPrefixed(bytes, offset, kMaxRecipientBytes, out.recipient) ||
         !ReadLengthPrefixed(bytes, offset, kMaxBodyBytes, out.body) ||
         offset != bytes.size()) {
         out.recipient.clear();
