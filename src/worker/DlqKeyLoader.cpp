@@ -3,7 +3,9 @@
 #include <openssl/crypto.h>
 
 #include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <utility>
@@ -51,8 +53,18 @@ std::string ReadKeyFromFile(const std::string& path) {
     }
 
     ScopedSensitiveString buf;
+    std::error_code dir_ec;
+    if (std::filesystem::is_directory(path, dir_ec)) {
+        throw std::invalid_argument(
+            "DLQ_ENCRYPTION_KEY_FILE must be a regular file, not a directory: " + path);
+    }
+
 #ifndef _WIN32
-    int fd = ::open(path.c_str(), O_RDONLY);
+    int open_flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
+#endif
+    int fd = ::open(path.c_str(), open_flags);
     if (fd < 0) {
         throw std::invalid_argument("Failed to open DLQ_ENCRYPTION_KEY_FILE: " + path);
     }
@@ -83,6 +95,9 @@ std::string ReadKeyFromFile(const std::string& path) {
     while (total < buf.value.size()) {
         const ssize_t n = ::read(fd, buf.value.data() + total, buf.value.size() - total);
         if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             throw std::invalid_argument("Failed to read DLQ_ENCRYPTION_KEY_FILE: " + path);
         }
         if (n == 0) {
@@ -214,7 +229,12 @@ std::shared_ptr<const DlqCrypto> LoadDlqCryptoFromEnv(
         if (!env_lookup) {
             return std::nullopt;
         }
-        return env_lookup(name);
+        std::optional<std::string> val = env_lookup(name);
+        if (val.has_value() && val->empty()) {
+            CleanseString(*val);
+            return std::nullopt;
+        }
+        return val;
     };
 
     struct OptionalCleaner {

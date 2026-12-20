@@ -13,7 +13,9 @@
 #include <string>
 #include <string_view>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -52,8 +54,14 @@ class TempKeyFile {
 public:
     explicit TempKeyFile(std::string_view tag, std::string_view contents) {
         const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+#ifdef _WIN32
+        const int pid = _getpid();
+#else
+        const int pid = static_cast<int>(::getpid());
+#endif
         path_ = std::filesystem::temp_directory_path() /
-                ("dlq_key_test_" + std::string(tag) + "_" + std::to_string(now) + ".key");
+                ("dlq_key_test_" + std::string(tag) + "_" +
+                 std::to_string(pid) + "_" + std::to_string(now) + ".key");
         {
             std::ofstream out(path_, std::ios::binary | std::ios::trunc);
             out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
@@ -394,4 +402,127 @@ TEST(DlqConfigTest, DlqManagerConfigDefaultsAndValidation) {
     encrypted_valid.crypto = std::make_shared<const DlqCrypto>(
         DlqKeyEntry{"k1", std::string(kKeyA)});
     EXPECT_NO_THROW((DlqManager{encrypted_valid}));
+}
+
+TEST(DlqConfigTest, StartupReportWarnsWhenKeyConfiguredWithRedactedMode) {
+    auto key_crypto = std::make_shared<const DlqCrypto>(
+        DlqKeyEntry{"k1", std::string(kKeyA)});
+
+    // REDACTED with no key -> key_loaded=false, no warning
+    {
+        DlqConfig cfg;
+        const DlqConfigStartupReport report = BuildDlqConfigStartupReport(cfg);
+        EXPECT_NE(report.status_line.find("mode=redacted"), std::string::npos);
+        EXPECT_NE(report.status_line.find("key_loaded=false"), std::string::npos);
+        EXPECT_NE(report.status_line.find("kid=none"), std::string::npos);
+        EXPECT_FALSE(report.warning_line.has_value());
+    }
+
+    // REDACTED with key loaded -> key_loaded=true + explicit warning
+    {
+        DlqConfig cfg;
+        cfg.body_mode = dlq_record::DlqBodyMode::REDACTED;
+        cfg.crypto = key_crypto;
+        const DlqConfigStartupReport report = BuildDlqConfigStartupReport(cfg);
+        EXPECT_NE(report.status_line.find("mode=redacted"), std::string::npos);
+        EXPECT_NE(report.status_line.find("key_loaded=true"), std::string::npos);
+        EXPECT_NE(report.status_line.find("kid=k1"), std::string::npos);
+        ASSERT_TRUE(report.warning_line.has_value());
+        EXPECT_NE(
+            report.warning_line->find("key configured but mode=redacted: new records will NOT be encrypted"),
+            std::string::npos);
+    }
+
+    // ENCRYPTED with key loaded -> key_loaded=true, no warning
+    {
+        DlqConfig cfg;
+        cfg.body_mode = dlq_record::DlqBodyMode::ENCRYPTED;
+        cfg.crypto = key_crypto;
+        const DlqConfigStartupReport report = BuildDlqConfigStartupReport(cfg);
+        EXPECT_NE(report.status_line.find("mode=encrypted"), std::string::npos);
+        EXPECT_NE(report.status_line.find("key_loaded=true"), std::string::npos);
+        EXPECT_NE(report.status_line.find("kid=k1"), std::string::npos);
+        EXPECT_FALSE(report.warning_line.has_value());
+    }
+}
+
+TEST(DlqConfigTest, EmptyStringEnvVarsTreatedAsUnset) {
+    EnvMap empty_env{
+        {"DLQ_ENCRYPTION_KEY", ""},
+        {"DLQ_ENCRYPTION_KEY_ID", ""},
+        {"DLQ_ENCRYPTION_KEY_FILE", ""},
+        {"DLQ_ENCRYPTION_PREVIOUS_KEYS", ""}
+    };
+
+    EXPECT_EQ(
+        LoadDlqCryptoFromEnv(dlq_record::DlqBodyMode::REDACTED, MakeLookup(empty_env)),
+        nullptr);
+
+    try {
+        LoadDlqCryptoFromEnv(dlq_record::DlqBodyMode::ENCRYPTED, MakeLookup(empty_env));
+        FAIL() << "Expected throw in ENCRYPTED mode with empty env vars";
+    } catch (const std::invalid_argument& ex) {
+        EXPECT_NE(std::string_view(ex.what()).find("DLQ_ENCRYPTION_KEY"), std::string_view::npos);
+    }
+}
+
+TEST(DlqConfigTest, PreviousKeysWithoutPrimaryKeyThrows) {
+    EnvMap env{
+        {"DLQ_ENCRYPTION_PREVIOUS_KEYS", "k-old:" + std::string(kKeyA)}
+    };
+    for (auto mode : {dlq_record::DlqBodyMode::REDACTED, dlq_record::DlqBodyMode::ENCRYPTED}) {
+        try {
+            LoadDlqCryptoFromEnv(mode, MakeLookup(env));
+            FAIL() << "Expected throw when previous keys are set without primary key";
+        } catch (const std::invalid_argument& ex) {
+            ExpectNoSecretLeak(ex, kKeyA);
+            EXPECT_NE(
+                std::string_view(ex.what()).find("DLQ_ENCRYPTION_PREVIOUS_KEYS"),
+                std::string_view::npos);
+        }
+    }
+}
+
+TEST(DlqConfigTest, KeyFileDirectoryAndSymlinkBehavior) {
+    // Directory path as DLQ_ENCRYPTION_KEY_FILE -> throws
+    {
+        const std::string dir_path = std::filesystem::temp_directory_path().string();
+        EnvMap env{
+            {"DLQ_ENCRYPTION_KEY_ID", "k-dir"},
+            {"DLQ_ENCRYPTION_KEY_FILE", dir_path}
+        };
+        EXPECT_THROW(
+            LoadDlqCryptoFromEnv(dlq_record::DlqBodyMode::ENCRYPTED, MakeLookup(env)),
+            std::invalid_argument);
+    }
+
+#ifndef _WIN32
+    // Symlink to 0600 key file -> succeeds; symlink to 0644 key file -> throws
+    {
+        TempKeyFile target("sym_target", kKeyA);
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        const std::filesystem::path link_path =
+            std::filesystem::temp_directory_path() /
+            ("dlq_key_symlink_" + std::to_string(static_cast<int>(::getpid())) + "_" +
+             std::to_string(now) + ".key");
+        std::error_code ec;
+        std::filesystem::remove(link_path, ec);
+        std::filesystem::create_symlink(target.Path(), link_path, ec);
+        ASSERT_FALSE(ec) << ec.message();
+
+        EnvMap env{
+            {"DLQ_ENCRYPTION_KEY_ID", "k-sym"},
+            {"DLQ_ENCRYPTION_KEY_FILE", link_path.string()}
+        };
+        auto crypto = LoadDlqCryptoFromEnv(dlq_record::DlqBodyMode::ENCRYPTED, MakeLookup(env));
+        EXPECT_NE(crypto, nullptr);
+
+        target.SetMode(0644);
+        EXPECT_THROW(
+            LoadDlqCryptoFromEnv(dlq_record::DlqBodyMode::ENCRYPTED, MakeLookup(env)),
+            std::invalid_argument);
+
+        std::filesystem::remove(link_path, ec);
+    }
+#endif
 }

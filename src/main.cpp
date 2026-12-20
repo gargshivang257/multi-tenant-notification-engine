@@ -33,6 +33,14 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
 
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg == "--dlq-key" || arg.rfind("--dlq-key=", 0) == 0) {
+            std::cerr << "Error: keys must come from env or file\n";
+            return 1;
+        }
+    }
+
     bool replay_dlq = false;
     std::string redis_host = "127.0.0.1";
     int redis_port = 6379;
@@ -40,35 +48,82 @@ int main(int argc, char* argv[]) {
     std::string dlq_file;
     dlq_record::DlqBodyMode dlq_body_mode = dlq_record::DlqBodyMode::REDACTED;
     int64_t dlq_retention_seconds = 86400;
+    bool seen_dlq_body_mode = false;
+    bool seen_dlq_retention_hours = false;
+
+    auto extract_flag_value =
+        [&](int& idx, std::string_view arg, std::string_view flag_name) -> std::optional<std::string_view> {
+        if (arg == flag_name) {
+            if (idx + 1 >= argc) {
+                return std::nullopt;
+            }
+            return std::string_view(argv[++idx]);
+        }
+        if (arg.size() > flag_name.size() &&
+            arg.compare(0, flag_name.size(), flag_name) == 0 &&
+            arg[flag_name.size()] == '=') {
+            return arg.substr(flag_name.size() + 1);
+        }
+        return std::nullopt;
+    };
+
+    auto matches_flag = [](std::string_view arg, std::string_view flag_name) -> bool {
+        return arg == flag_name ||
+               (arg.size() > flag_name.size() &&
+                arg.compare(0, flag_name.size(), flag_name) == 0 &&
+                arg[flag_name.size()] == '=');
+    };
 
     try {
         for (int i = 1; i < argc; ++i) {
-            std::string arg = argv[i];
-            if (arg == "--dlq-key" || arg.rfind("--dlq-key=", 0) == 0) {
-                std::cerr << "Error: keys must come from env or file\n";
-                return 1;
-            } else if (arg == "--replay-dlq") {
+            std::string_view arg(argv[i]);
+            if (arg == "--replay-dlq") {
                 replay_dlq = true;
             } else if (arg == "--redis-host" && i + 1 < argc) {
                 redis_host = argv[++i];
             } else if (arg == "--redis-port" && i + 1 < argc) {
                 redis_port = std::stoi(argv[++i]);
-            } else if (arg == "--dlq-stream" && i + 1 < argc) {
-                dlq_stream = argv[++i];
-            } else if (arg == "--dlq-file" && i + 1 < argc) {
-                dlq_file = argv[++i];
-            } else if (arg == "--dlq-body-mode") {
-                if (i + 1 >= argc) {
+            } else if (matches_flag(arg, "--dlq-stream")) {
+                auto val = extract_flag_value(i, arg, "--dlq-stream");
+                if (!val.has_value()) {
+                    std::cerr << "Error: --dlq-stream requires a value\n";
+                    return 1;
+                }
+                dlq_stream = std::string(*val);
+            } else if (matches_flag(arg, "--dlq-file")) {
+                auto val = extract_flag_value(i, arg, "--dlq-file");
+                if (!val.has_value()) {
+                    std::cerr << "Error: --dlq-file requires a value\n";
+                    return 1;
+                }
+                dlq_file = std::string(*val);
+            } else if (matches_flag(arg, "--dlq-body-mode")) {
+                if (seen_dlq_body_mode) {
+                    std::cerr << "Error: duplicate --dlq-body-mode flag\n";
+                    return 1;
+                }
+                seen_dlq_body_mode = true;
+                auto val = extract_flag_value(i, arg, "--dlq-body-mode");
+                if (!val.has_value()) {
                     std::cerr << "Error: --dlq-body-mode requires a value (encrypted|redacted)\n";
                     return 1;
                 }
-                dlq_body_mode = ParseDlqBodyMode(argv[++i]);
-            } else if (arg == "--dlq-retention-hours") {
-                if (i + 1 >= argc) {
+                dlq_body_mode = ParseDlqBodyMode(*val);
+            } else if (matches_flag(arg, "--dlq-retention-hours")) {
+                if (seen_dlq_retention_hours) {
+                    std::cerr << "Error: duplicate --dlq-retention-hours flag\n";
+                    return 1;
+                }
+                seen_dlq_retention_hours = true;
+                auto val = extract_flag_value(i, arg, "--dlq-retention-hours");
+                if (!val.has_value()) {
                     std::cerr << "Error: --dlq-retention-hours requires a value in [1, 2160]\n";
                     return 1;
                 }
-                dlq_retention_seconds = ParseDlqRetentionHours(argv[++i]);
+                dlq_retention_seconds = ParseDlqRetentionHours(*val);
+            } else if (arg.rfind("--dlq-", 0) == 0) {
+                std::cerr << "Error: unrecognized DLQ flag: " << arg << "\n";
+                return 1;
             }
         }
     } catch (const std::exception& ex) {
@@ -79,9 +134,13 @@ int main(int argc, char* argv[]) {
     auto env_lookup = [](std::string_view name) -> std::optional<std::string> {
         std::string key(name);
 #ifdef _MSC_VER
-#pragma warning(suppress : 4996)
+#pragma warning(push)
+#pragma warning(disable : 4996)
 #endif
         const char* val = std::getenv(key.c_str());
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
         if (val == nullptr) {
             return std::nullopt;
         }
@@ -89,9 +148,9 @@ int main(int argc, char* argv[]) {
     };
 
     std::shared_ptr<const DlqCrypto> dlq_crypto;
+    DlqConfig validated_dlq_cfg;
     try {
         dlq_crypto = LoadDlqCryptoFromEnv(dlq_body_mode, env_lookup);
-        DlqConfig validated_dlq_cfg;
         validated_dlq_cfg.redis_host = redis_host;
         validated_dlq_cfg.redis_port = redis_port;
         validated_dlq_cfg.stream_key = dlq_stream;
@@ -105,11 +164,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    SafeLogger::Instance().LogLine(
-        std::string("[DLQ CONFIG] mode=") +
-        (dlq_body_mode == dlq_record::DlqBodyMode::ENCRYPTED ? "encrypted" : "redacted") +
-        " kid=" + (dlq_crypto ? dlq_crypto->PrimaryKid() : std::string("none")) +
-        " retention_hours=" + std::to_string(dlq_retention_seconds / 3600));
+    const DlqConfigStartupReport startup_report =
+        BuildDlqConfigStartupReport(validated_dlq_cfg);
+    SafeLogger::Instance().LogLine(startup_report.status_line);
+    if (startup_report.warning_line.has_value()) {
+        SafeLogger::Instance().LogLine(*startup_report.warning_line);
+    }
 
     GatewayConfig gateway_cfg;
     gateway_cfg.reserve_ttl = std::chrono::seconds(300);

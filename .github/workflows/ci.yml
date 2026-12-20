@@ -56,7 +56,7 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir build --output-on-failure
 
-      - name: Smoke test encrypted DLQ startup fails without key
+      - name: Smoke test encrypted DLQ CLI validation
         run: |
           set +e
           ./build/notification_engine --dlq-body-mode encrypted > /dev/null 2> dlq_smoke_stderr.txt
@@ -65,6 +65,29 @@ jobs:
           cat dlq_smoke_stderr.txt >&2
           test "$rc" -ne 0
           grep -q "DLQ_ENCRYPTION_KEY" dlq_smoke_stderr.txt
+
+          set +e
+          ./build/notification_engine --dlq-body-mode=encrypted > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+          grep -q "DLQ_ENCRYPTION_KEY" dlq_smoke_stderr.txt
+
+          set +e
+          ./build/notification_engine --dlq-bodymode encrypted > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+
+          set +e
+          ./build/notification_engine --dlq-key abc > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+          grep -q "keys must come from env or file" dlq_smoke_stderr.txt
           rm -f dlq_smoke_stderr.txt
 
   sanitizers:

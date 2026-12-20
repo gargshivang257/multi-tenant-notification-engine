@@ -123,6 +123,22 @@ void ValidateDlqConfig(const DlqConfig& cfg) {
     }
 }
 
+DlqConfigStartupReport BuildDlqConfigStartupReport(const DlqConfig& cfg) {
+    const bool has_key = (cfg.crypto != nullptr);
+    const bool is_encrypted = (cfg.body_mode == dlq_record::DlqBodyMode::ENCRYPTED);
+    DlqConfigStartupReport report;
+    report.status_line =
+        std::string("[DLQ CONFIG] mode=") + (is_encrypted ? "encrypted" : "redacted") +
+        " key_loaded=" + (has_key ? "true" : "false") +
+        " kid=" + (has_key ? cfg.crypto->PrimaryKid() : std::string("none")) +
+        " retention_hours=" + std::to_string(cfg.retention_seconds / 3600);
+    if (!is_encrypted && has_key) {
+        report.warning_line =
+            "[DLQ CONFIG] WARNING: key configured but mode=redacted: new records will NOT be encrypted";
+    }
+    return report;
+}
+
 DlqManager::DlqManager(DlqConfig config)
     : config_(std::move(config)) {
     ValidateDlqConfig(config_);

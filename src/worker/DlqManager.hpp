@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,7 +34,13 @@ struct DlqConfig {
     std::function<int64_t()> now_s{DefaultDlqNowSeconds};
 };
 
+struct DlqConfigStartupReport {
+    std::string status_line;
+    std::optional<std::string> warning_line;
+};
+
 void ValidateDlqConfig(const DlqConfig& cfg);
+DlqConfigStartupReport BuildDlqConfigStartupReport(const DlqConfig& cfg);
 
 struct DlqRecord {
     NotificationPayload payload;
