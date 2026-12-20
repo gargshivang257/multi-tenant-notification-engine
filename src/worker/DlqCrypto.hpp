@@ -44,6 +44,8 @@ public:
     static constexpr size_t kIvHexLen = kIvBytes * 2;
     static constexpr size_t kTagBytes = 16;
 
+    // Pre-fetches the AES-256-GCM EVP_CIPHER and warms up OpenSSL DRBG state
+    // at construction so concurrent Encrypt/Decrypt calls need no lazy provider init.
     explicit DlqCrypto(DlqKeyEntry primary_key,
                        std::vector<DlqKeyEntry> previous_keys = {});
     ~DlqCrypto();

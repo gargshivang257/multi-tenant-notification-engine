@@ -13,6 +13,16 @@
 
 namespace {
 
+struct EvpCipherDeleter {
+    void operator()(EVP_CIPHER* cipher) const noexcept {
+        if (cipher != nullptr) {
+            EVP_CIPHER_free(cipher);
+        }
+    }
+};
+
+using EvpCipherPtr = std::unique_ptr<EVP_CIPHER, EvpCipherDeleter>;
+
 struct EvpCipherCtxDeleter {
     void operator()(EVP_CIPHER_CTX* ctx) const noexcept {
         if (ctx != nullptr) {
@@ -162,12 +172,16 @@ KeyMaterial ParseKeyEntry(const DlqKeyEntry& entry) {
 }
 
 DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
+                                   const EVP_CIPHER* cipher,
                                    std::string_view plaintext,
                                    std::string_view aad,
                                    const std::array<uint8_t, DlqCrypto::kIvBytes>& iv) {
     constexpr size_t kMaxInt = static_cast<size_t>(std::numeric_limits<int>::max());
     if (plaintext.size() > kMaxInt || aad.size() > kMaxInt) {
         throw std::length_error("Plaintext or AAD exceeds OpenSSL EVP length limit");
+    }
+    if (cipher == nullptr) {
+        throw std::logic_error("DlqCrypto cipher is not initialized");
     }
 
     EvpCipherCtxPtr ctx(EVP_CIPHER_CTX_new());
@@ -176,7 +190,7 @@ DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
         throw std::runtime_error("EVP_CIPHER_CTX_new failed");
     }
 
-    if (EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
+    if (EVP_EncryptInit_ex(ctx.get(), cipher, nullptr, nullptr, nullptr) != 1 ||
         EVP_CIPHER_CTX_ctrl(
             ctx.get(), EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(iv.size()), nullptr) != 1 ||
         EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key.bytes.data(), iv.data()) != 1) {
@@ -239,6 +253,7 @@ DlqEncryptedEnvelope EncryptWithIv(const KeyMaterial& key,
 
 struct DlqCrypto::KeyRing {
     std::vector<KeyMaterial> keys; // keys[0] is always the primary key
+    EvpCipherPtr cipher;
 };
 
 DlqCrypto::DlqCrypto(DlqKeyEntry primary_key, std::vector<DlqKeyEntry> previous_keys)
@@ -257,6 +272,22 @@ DlqCrypto::DlqCrypto(DlqKeyEntry primary_key, std::vector<DlqKeyEntry> previous_
         }
         ring_->keys.push_back(std::move(mat));
     }
+
+    // Pre-fetch AES-256-GCM and warm up OpenSSL's global DRBG/provider state on the
+    // constructing thread so concurrent Encrypt/Decrypt calls avoid lazy init races.
+    ring_->cipher.reset(EVP_CIPHER_fetch(nullptr, "AES-256-GCM", nullptr));
+    if (!ring_->cipher) {
+        ERR_clear_error();
+        throw std::runtime_error("EVP_CIPHER_fetch failed for AES-256-GCM");
+    }
+
+    uint8_t warmup_byte = 0;
+    if (RAND_bytes(&warmup_byte, 1) != 1) {
+        ERR_clear_error();
+        OPENSSL_cleanse(&warmup_byte, sizeof(warmup_byte));
+        throw std::runtime_error("RAND_bytes warmup failed in DlqCrypto constructor");
+    }
+    OPENSSL_cleanse(&warmup_byte, sizeof(warmup_byte));
 }
 
 DlqCrypto::~DlqCrypto() = default;
@@ -273,7 +304,7 @@ const std::string& DlqCrypto::PrimaryKid() const noexcept {
 
 DlqEncryptedEnvelope DlqCrypto::Encrypt(std::string_view plaintext,
                                         std::string_view aad) const {
-    if (!ring_ || ring_->keys.empty()) {
+    if (!ring_ || ring_->keys.empty() || !ring_->cipher) {
         throw std::logic_error("DlqCrypto instance has no active key ring");
     }
 
@@ -282,14 +313,14 @@ DlqEncryptedEnvelope DlqCrypto::Encrypt(std::string_view plaintext,
         ERR_clear_error();
         throw std::runtime_error("RAND_bytes failed to generate 96-bit AES-GCM IV");
     }
-    return EncryptWithIv(ring_->keys.front(), plaintext, aad, iv);
+    return EncryptWithIv(ring_->keys.front(), ring_->cipher.get(), plaintext, aad, iv);
 }
 
 DlqEncryptedEnvelope DlqCrypto::EncryptWithFixedIvForTesting(
     std::string_view plaintext,
     std::string_view aad,
     std::string_view iv_hex) const {
-    if (!ring_ || ring_->keys.empty()) {
+    if (!ring_ || ring_->keys.empty() || !ring_->cipher) {
         throw std::logic_error("DlqCrypto instance has no active key ring");
     }
 
@@ -297,12 +328,12 @@ DlqEncryptedEnvelope DlqCrypto::EncryptWithFixedIvForTesting(
     if (!HexDecodeExact(iv_hex, iv.data(), iv.size())) {
         throw std::invalid_argument("Test IV must be exactly 24 hex characters (12 bytes)");
     }
-    return EncryptWithIv(ring_->keys.front(), plaintext, aad, iv);
+    return EncryptWithIv(ring_->keys.front(), ring_->cipher.get(), plaintext, aad, iv);
 }
 
 DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
                                     std::string_view aad) const {
-    if (!ring_ || ring_->keys.empty() || !IsValidKid(envelope.kid)) {
+    if (!ring_ || ring_->keys.empty() || !ring_->cipher || !IsValidKid(envelope.kid)) {
         return {DlqDecryptStatus::INVALID_ENVELOPE, {}};
     }
 
@@ -339,7 +370,7 @@ DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
         return {DlqDecryptStatus::INTERNAL_ERROR, {}};
     }
 
-    if (EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
+    if (EVP_DecryptInit_ex(ctx.get(), ring_->cipher.get(), nullptr, nullptr, nullptr) != 1 ||
         EVP_CIPHER_CTX_ctrl(
             ctx.get(), EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(iv.size()), nullptr) != 1 ||
         EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key->bytes.data(), iv.data()) != 1) {
