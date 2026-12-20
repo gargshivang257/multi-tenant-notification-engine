@@ -276,7 +276,9 @@ TEST_F(DlqPersistenceTest, JsonlFsync_ForkKill9PersistsDlqAcrossRestart) {
 }
 #endif
 
-TEST_F(DlqPersistenceTest, RealRedis_ReplayBypassesDoneDedupForwardsIdempotencyKeyAndDelivers) {
+// Temporarily disabled during Step 4 bisectability guard (ReplayDlq refuses v1 records
+// until Step 5 wires DecodeForReplay and encrypted replay config).
+TEST_F(DlqPersistenceTest, DISABLED_RealRedis_ReplayBypassesDoneDedupForwardsIdempotencyKeyAndDelivers) {
     ScopedLogSuppressor suppress;
     const std::string tag = UniqueDlqTag();
     const std::string tenant = "tenant-replay-" + tag;

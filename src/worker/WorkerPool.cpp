@@ -360,6 +360,11 @@ size_t WorkerPool::ReplayDlq(size_t max_batch) {
     std::vector<DlqRecord> replayed;
     replayed.reserve(entries.size());
     for (auto& rec : entries) {
+        // Step 4 bisectability guard (replaced by DecodeForReplay in Step 5):
+        // fail closed on any v1 record so we never replay a redacted/placeholder body.
+        if (rec.sanitized_json.find("\"v\"") != std::string::npos) {
+            continue;
+        }
         NotificationPayload replay_payload = rec.payload;
         if (EnqueueReplayPayload(std::move(replay_payload), true)) {
             replayed.push_back(std::move(rec));
