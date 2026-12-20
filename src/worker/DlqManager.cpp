@@ -202,7 +202,7 @@ ErrorCategory DlqManager::StringToErrorCategory(const std::string& category_str)
 bool DlqManager::PersistToRedisStream(const NotificationPayload& payload,
                                       const std::string& category_str,
                                       const std::string& error_detail,
-                                      const std::string& sanitized_json,
+                                      const std::string& record_json,
                                       int64_t timestamp_ms) {
     if (!HasRedisConnection()) {
         return false;
@@ -216,26 +216,34 @@ bool DlqManager::PersistToRedisStream(const NotificationPayload& payload,
 
     const std::string attempt_str = std::to_string(payload.retry_count);
     const std::string ts_str = std::to_string(timestamp_ms);
+    const std::string tenant_capped = CapString(payload.tenant_id, dlq_record::kMaxIdFieldBytes);
+    const std::string idem_capped = CapString(payload.idempotency_key, dlq_record::kMaxIdFieldBytes);
+    const std::string error_capped = CapString(error_detail, dlq_record::kMaxErrorDetailBytes);
+    const std::string msg_id_capped = CapString(payload.message_id, dlq_record::kMaxIdFieldBytes);
+    const std::string channel_capped = CapString(payload.channel, dlq_record::kMaxIdFieldBytes);
+    const std::string tpl_capped = CapString(payload.template_id, dlq_record::kMaxIdFieldBytes);
 
-    std::array<const char*, 23> argv = {
+    std::array<std::string_view, 23> fields = {
         "XADD",
-        config_.stream_key.c_str(),
+        config_.stream_key,
         "*",
-        "payload", sanitized_json.c_str(),
-        "tenant_id", payload.tenant_id.c_str(),
-        "idempotency_key", payload.idempotency_key.c_str(),
-        "error", error_detail.c_str(),
-        "error_category", category_str.c_str(),
-        "attempt_count", attempt_str.c_str(),
-        "timestamp", ts_str.c_str(),
-        "message_id", payload.message_id.c_str(),
-        "channel", payload.channel.c_str(),
-        "template_id", payload.template_id.c_str()
+        "payload", record_json,
+        "tenant_id", tenant_capped,
+        "idempotency_key", idem_capped,
+        "error", error_capped,
+        "error_category", category_str,
+        "attempt_count", attempt_str,
+        "timestamp", ts_str,
+        "message_id", msg_id_capped,
+        "channel", channel_capped,
+        "template_id", tpl_capped
     };
 
+    std::array<const char*, 23> argv{};
     std::array<size_t, 23> argvlen{};
-    for (size_t i = 0; i < argv.size(); ++i) {
-        argvlen[i] = std::strlen(argv[i]);
+    for (size_t i = 0; i < fields.size(); ++i) {
+        argv[i] = fields[i].data();
+        argvlen[i] = fields[i].size();
     }
 
     redisReply* reply = static_cast<redisReply*>(

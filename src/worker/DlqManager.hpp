@@ -114,7 +114,7 @@ private:
     bool PersistToRedisStream(const NotificationPayload& payload,
                               const std::string& category_str,
                               const std::string& error_detail,
-                              const std::string& sanitized_json,
+                              const std::string& record_json,
                               int64_t timestamp_ms);
     bool AppendJsonlWithFsync(const std::string& jsonl_line);
     std::vector<DlqRecord> ReadJsonlFile(size_t max_batch) const;
