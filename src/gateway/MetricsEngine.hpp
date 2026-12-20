@@ -334,6 +334,11 @@ public:
             }
         }
 
+        std::cout << "dlq_encrypt_failures_total: "
+                  << dlq_encrypt_failures_total_.load(std::memory_order_relaxed) << "\n";
+        std::cout << "dlq_record_truncated_total: "
+                  << dlq_record_truncated_total_.load(std::memory_order_relaxed) << "\n";
+
         double avg_latency = GetAverageDeliveryLatency();
         std::cout << "notification_delivery_latency_seconds (average): " << avg_latency << "s\n";
         std::cout << "================================================\n\n";
@@ -433,6 +438,16 @@ public:
                    << metric->count.load(std::memory_order_relaxed) << "\n";
             }
         }
+
+        ss << "\n# HELP dlq_encrypt_failures_total Total DLQ encryption failures that fell back to redacted mode.\n"
+           << "# TYPE dlq_encrypt_failures_total counter\n"
+           << "dlq_encrypt_failures_total "
+           << dlq_encrypt_failures_total_.load(std::memory_order_relaxed) << "\n\n";
+
+        ss << "# HELP dlq_record_truncated_total Total DLQ records with one or more fields truncated to enforce size caps.\n"
+           << "# TYPE dlq_record_truncated_total counter\n"
+           << "dlq_record_truncated_total "
+           << dlq_record_truncated_total_.load(std::memory_order_relaxed) << "\n";
 
         return ss.str();
     }

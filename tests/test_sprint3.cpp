@@ -156,8 +156,8 @@ TEST_F(Sprint3Test, DlqManagerRoutingSanitizationAndDraining) {
     auto batch1 = dlq.DrainDlq(2);
     ASSERT_EQ(batch1.size(), 2u);
     EXPECT_EQ(batch1[0].payload.message_id, "msg-1");
-    EXPECT_NE(batch1[0].sanitized_json.find("\"failed_message_id\": \"msg-1\""), std::string::npos);
-    EXPECT_NE(batch1[0].sanitized_json.find("\"error_category\": \"TRANSIENT_HTTP_5XX\""), std::string::npos);
+    EXPECT_NE(batch1[0].sanitized_json.find("\"message_id\": \"msg-1\""), std::string::npos);
+    EXPECT_NE(batch1[0].sanitized_json.find("\"category\": \"TRANSIENT_HTTP_5XX\""), std::string::npos);
     EXPECT_EQ(batch1[1].payload.message_id, "msg-2");
     EXPECT_EQ(dlq.GetPendingFallbackCount(), 1u);
 

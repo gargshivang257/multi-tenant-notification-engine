@@ -106,6 +106,7 @@ add_executable(engine_tests
     tests/test_dlq_crypto.cpp
     tests/test_dlq_record.cpp
     tests/test_dlq_config.cpp
+    tests/test_dlq_write_path.cpp
     tests/test_dlq_persistence.cpp
     tests/test_sprint3.cpp
     tests/test_sprint4.cpp

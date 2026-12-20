@@ -190,7 +190,7 @@ TEST_F(DlqPersistenceTest, RealRedis_ForkKill9PersistsDlqAcrossRestart) {
     EXPECT_EQ(entries[0].error_detail, "503 timeout");
     EXPECT_EQ(entries[0].attempt_count, 3);
     EXPECT_GT(entries[0].timestamp_ms, 0);
-    EXPECT_NE(entries[0].sanitized_json.find("\"failed_message_id\": \"crash-dlq-1\""), std::string::npos);
+    EXPECT_NE(entries[0].sanitized_json.find("\"message_id\": \"crash-dlq-1\""), std::string::npos);
     EXPECT_NE(entries[0].sanitized_json.find("***4567"), std::string::npos);
     EXPECT_EQ(entries[0].sanitized_json.find("112233"), std::string::npos);
     EXPECT_EQ(entries[0].sanitized_json.find("15551234567"), std::string::npos);
