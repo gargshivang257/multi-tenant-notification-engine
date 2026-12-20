@@ -41,7 +41,7 @@ endif()
 
 # Find packages provided via vcpkg registry mapping
 find_package(Threads REQUIRED)
-find_package(OpenSSL REQUIRED)
+find_package(OpenSSL 3.0 REQUIRED)
 find_package(hiredis CONFIG QUIET)
 if(NOT hiredis_FOUND)
     find_path(HIREDIS_INCLUDE_DIR hiredis/hiredis.h REQUIRED)

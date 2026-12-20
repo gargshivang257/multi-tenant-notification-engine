@@ -273,8 +273,8 @@ DlqCrypto::DlqCrypto(DlqKeyEntry primary_key, std::vector<DlqKeyEntry> previous_
         ring_->keys.push_back(std::move(mat));
     }
 
-    // Pre-fetch AES-256-GCM and warm up OpenSSL's global DRBG/provider state on the
-    // constructing thread so concurrent Encrypt/Decrypt calls avoid lazy init races.
+    // Cache the fetched AES-256-GCM cipher and perform a fail-fast RNG health check
+    // at construction so unusable crypto/RNG state surfaces immediately.
     ring_->cipher.reset(EVP_CIPHER_fetch(nullptr, "AES-256-GCM", nullptr));
     if (!ring_->cipher) {
         ERR_clear_error();
@@ -284,10 +284,8 @@ DlqCrypto::DlqCrypto(DlqKeyEntry primary_key, std::vector<DlqKeyEntry> previous_
     uint8_t warmup_byte = 0;
     if (RAND_bytes(&warmup_byte, 1) != 1) {
         ERR_clear_error();
-        OPENSSL_cleanse(&warmup_byte, sizeof(warmup_byte));
         throw std::runtime_error("RAND_bytes warmup failed in DlqCrypto constructor");
     }
-    OPENSSL_cleanse(&warmup_byte, sizeof(warmup_byte));
 }
 
 DlqCrypto::~DlqCrypto() = default;
@@ -333,7 +331,10 @@ DlqEncryptedEnvelope DlqCrypto::EncryptWithFixedIvForTesting(
 
 DlqDecryptResult DlqCrypto::Decrypt(const DlqEncryptedEnvelope& envelope,
                                     std::string_view aad) const {
-    if (!ring_ || ring_->keys.empty() || !ring_->cipher || !IsValidKid(envelope.kid)) {
+    if (!ring_ || ring_->keys.empty() || !ring_->cipher) {
+        return {DlqDecryptStatus::INTERNAL_ERROR, {}};
+    }
+    if (!IsValidKid(envelope.kid)) {
         return {DlqDecryptStatus::INVALID_ENVELOPE, {}};
     }
 
