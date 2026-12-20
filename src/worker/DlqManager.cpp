@@ -90,14 +90,20 @@ int64_t ExtractJsonIntField(const std::string& json, const std::string& field) {
 DlqRecord ParseJsonlRecord(const std::string& line) {
     DlqRecord rec;
     rec.sanitized_json = line;
-    rec.payload.message_id = ExtractJsonStringField(line, "failed_message_id");
+    rec.payload.message_id = ExtractJsonStringField(line, "message_id");
+    if (rec.payload.message_id.empty()) {
+        rec.payload.message_id = ExtractJsonStringField(line, "failed_message_id");
+    }
     rec.payload.tenant_id = ExtractJsonStringField(line, "tenant_id");
     rec.payload.idempotency_key = ExtractJsonStringField(line, "idempotency_key");
     rec.payload.channel = ExtractJsonStringField(line, "channel");
     rec.payload.template_id = ExtractJsonStringField(line, "template_id");
     rec.payload.recipient = ExtractJsonStringField(line, "recipient");
     rec.payload.body = ExtractJsonStringField(line, "body");
-    const std::string cat_str = ExtractJsonStringField(line, "error_category");
+    std::string cat_str = ExtractJsonStringField(line, "category");
+    if (cat_str.empty()) {
+        cat_str = ExtractJsonStringField(line, "error_category");
+    }
     rec.category = DlqManager::StringToErrorCategory(cat_str);
     rec.error_detail = ExtractJsonStringField(line, "error");
     rec.attempt_count = static_cast<int32_t>(ExtractJsonIntField(line, "attempt_count"));
@@ -471,13 +477,14 @@ std::vector<DlqRecord> DlqManager::ReadPersistedEntries(size_t max_batch) const 
                             else if (k == "tenant_id") rec.payload.tenant_id = v;
                             else if (k == "idempotency_key") rec.payload.idempotency_key = v;
                             else if (k == "error") rec.error_detail = v;
-                            else if (k == "error_category") rec.category = StringToErrorCategory(v);
-                            else if (k == "attempt_count") {
+                            else if (k == "error_category" || k == "category") {
+                                rec.category = StringToErrorCategory(v);
+                            } else if (k == "attempt_count") {
                                 rec.attempt_count = std::stoi(v);
                                 rec.payload.retry_count = rec.attempt_count;
                             } else if (k == "timestamp") {
                                 rec.timestamp_ms = std::stoll(v);
-                            } else if (k == "message_id") {
+                            } else if (k == "message_id" || k == "failed_message_id") {
                                 rec.payload.message_id = v;
                             } else if (k == "channel") {
                                 rec.payload.channel = v;
@@ -485,6 +492,20 @@ std::vector<DlqRecord> DlqManager::ReadPersistedEntries(size_t max_batch) const 
                                 rec.payload.template_id = v;
                             }
                         }
+                    }
+                    if (rec.payload.message_id.empty() && !rec.sanitized_json.empty()) {
+                        rec.payload.message_id = ExtractJsonStringField(rec.sanitized_json, "message_id");
+                        if (rec.payload.message_id.empty()) {
+                            rec.payload.message_id =
+                                ExtractJsonStringField(rec.sanitized_json, "failed_message_id");
+                        }
+                    }
+                    if (rec.category == ErrorCategory::NONE && !rec.sanitized_json.empty()) {
+                        std::string cat_str = ExtractJsonStringField(rec.sanitized_json, "category");
+                        if (cat_str.empty()) {
+                            cat_str = ExtractJsonStringField(rec.sanitized_json, "error_category");
+                        }
+                        rec.category = StringToErrorCategory(cat_str);
                     }
                     if (rec.payload.recipient.empty() && !rec.sanitized_json.empty()) {
                         rec.payload.recipient = ExtractJsonStringField(rec.sanitized_json, "recipient");
