@@ -94,6 +94,19 @@ public:
     void ClearForTesting();
 
 private:
+    struct LocalFallbackEntry {
+        std::string record_json;
+        ErrorCategory category{ErrorCategory::NONE};
+        std::string error_detail;
+        std::string message_id;
+        std::string tenant_id;
+        std::string idempotency_key;
+        std::string channel;
+        std::string template_id;
+        int32_t attempt_count{0};
+        int64_t timestamp_ms{0};
+    };
+
     std::string BuildDlqRecordJson(const NotificationPayload& payload,
                                    const std::string& category_str,
                                    const std::string& error_detail,
@@ -110,7 +123,7 @@ private:
     std::unique_ptr<RedisConnectionPool> redis_pool_;
 
     mutable std::mutex mutex_;
-    std::deque<DlqRecord> local_fallback_;
+    std::deque<LocalFallbackEntry> local_fallback_;
     std::atomic<uint64_t> total_routed_{0};
 };
 

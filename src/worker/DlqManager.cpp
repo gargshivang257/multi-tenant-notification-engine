@@ -106,6 +106,30 @@ DlqRecord ParseJsonlRecord(const std::string& line) {
     return rec;
 }
 
+std::string CapString(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) {
+        return std::string(s);
+    }
+    return std::string(s.substr(0, max_bytes));
+}
+
+template <typename EntryT>
+DlqRecord LocalFallbackToDlqRecord(EntryT&& entry) {
+    DlqRecord rec;
+    rec.sanitized_json = std::forward<EntryT>(entry).record_json;
+    rec.category = entry.category;
+    rec.error_detail = std::forward<EntryT>(entry).error_detail;
+    rec.attempt_count = entry.attempt_count;
+    rec.timestamp_ms = entry.timestamp_ms;
+    rec.payload.message_id = std::forward<EntryT>(entry).message_id;
+    rec.payload.tenant_id = std::forward<EntryT>(entry).tenant_id;
+    rec.payload.idempotency_key = std::forward<EntryT>(entry).idempotency_key;
+    rec.payload.channel = std::forward<EntryT>(entry).channel;
+    rec.payload.template_id = std::forward<EntryT>(entry).template_id;
+    rec.payload.retry_count = entry.attempt_count;
+    return rec;
+}
+
 } // namespace
 
 void ValidateDlqConfig(const DlqConfig& cfg) {
@@ -341,8 +365,10 @@ DlqPersistResult DlqManager::RouteToDeadLetterDetailed(const NotificationPayload
 
     if (PersistToRedisStream(payload, category_str, error_detail, record_json, timestamp_ms)) {
         SafeLogger::Instance().LogLine(
-            "[DLQ MANAGER] Persisted message " + payload.message_id +
-            " (" + category_str + ") to Redis Stream " + config_.stream_key + ": " + error_detail);
+            "[DLQ MANAGER] Persisted message " +
+            CapString(payload.message_id, dlq_record::kMaxIdFieldBytes) +
+            " (" + category_str + ") to Redis Stream " + config_.stream_key + ": " +
+            CapString(error_detail, dlq_record::kMaxErrorDetailBytes));
         return DlqPersistResult::REDIS_STREAM;
     }
 
@@ -350,21 +376,26 @@ DlqPersistResult DlqManager::RouteToDeadLetterDetailed(const NotificationPayload
     bool file_ok = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        local_fallback_.push_back(DlqRecord{
-            payload,
-            category,
-            error_detail,
+        local_fallback_.push_back(LocalFallbackEntry{
             record_json,
+            category,
+            CapString(error_detail, dlq_record::kMaxErrorDetailBytes),
+            CapString(payload.message_id, dlq_record::kMaxIdFieldBytes),
+            CapString(payload.tenant_id, dlq_record::kMaxIdFieldBytes),
+            CapString(payload.idempotency_key, dlq_record::kMaxIdFieldBytes),
+            CapString(payload.channel, dlq_record::kMaxIdFieldBytes),
+            CapString(payload.template_id, dlq_record::kMaxIdFieldBytes),
             payload.retry_count,
-            timestamp_ms,
-            ""
+            timestamp_ms
         });
         file_ok = AppendJsonlWithFsync(record_json);
     }
 
     SafeLogger::Instance().LogLine(
-        "[DLQ MANAGER] Persisted message " + payload.message_id +
-        " (" + category_str + ") to local DLQ fallback: " + error_detail);
+        "[DLQ MANAGER] Persisted message " +
+        CapString(payload.message_id, dlq_record::kMaxIdFieldBytes) +
+        " (" + category_str + ") to local DLQ fallback: " +
+        CapString(error_detail, dlq_record::kMaxErrorDetailBytes));
     return file_ok ? DlqPersistResult::JSONL_FILE : DlqPersistResult::MEMORY_ONLY;
 }
 
@@ -478,7 +509,7 @@ std::vector<DlqRecord> DlqManager::ReadPersistedEntries(size_t max_batch) const 
                              : std::min(max_batch, local_fallback_.size());
     records.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        records.push_back(local_fallback_[i]);
+        records.push_back(LocalFallbackToDlqRecord(local_fallback_[i]));
     }
     return records;
 }
@@ -538,7 +569,7 @@ std::vector<DlqRecord> DlqManager::DrainDlq(size_t max_batch) {
     size_t count = std::min(max_batch, local_fallback_.size());
     drained.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        drained.push_back(std::move(local_fallback_.front()));
+        drained.push_back(LocalFallbackToDlqRecord(std::move(local_fallback_.front())));
         local_fallback_.pop_front();
     }
     return drained;
