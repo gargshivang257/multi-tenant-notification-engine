@@ -3,21 +3,37 @@
 
 #include "gateway/IdempotencyEngine.hpp"
 #include "gateway/NotificationPayload.hpp"
+#include "worker/DlqCrypto.hpp"
+#include "worker/DlqRecord.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+inline int64_t DefaultDlqNowSeconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 struct DlqConfig {
     std::string redis_host{};
     int redis_port{0};
     std::string stream_key{"dlq:notifications"};
     std::string fallback_file_path{};
+    dlq_record::DlqBodyMode body_mode{dlq_record::DlqBodyMode::REDACTED};
+    int64_t retention_seconds{86400};
+    std::shared_ptr<const DlqCrypto> crypto{nullptr};
+    std::function<int64_t()> now_s{DefaultDlqNowSeconds};
 };
+
+void ValidateDlqConfig(const DlqConfig& cfg);
 
 struct DlqRecord {
     NotificationPayload payload;

@@ -16,6 +16,11 @@ inline constexpr size_t kMaxRecordBytes = 4 * 1024 * 1024;
 inline constexpr size_t kMaxRecipientBytes = 512;
 inline constexpr size_t kMaxIdFieldBytes = 256;
 
+enum class DlqBodyMode {
+    ENCRYPTED,
+    REDACTED
+};
+
 enum class DlqDecodeStatus {
     OK,
     LEGACY_OR_REDACTED,

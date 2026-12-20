@@ -281,10 +281,10 @@ DlqCrypto::DlqCrypto(DlqKeyEntry primary_key, std::vector<DlqKeyEntry> previous_
         throw std::runtime_error("EVP_CIPHER_fetch failed for AES-256-GCM");
     }
 
-    uint8_t warmup_byte = 0;
-    if (RAND_bytes(&warmup_byte, 1) != 1) {
+    uint8_t rng_probe = 0;
+    if (RAND_bytes(&rng_probe, 1) != 1) {
         ERR_clear_error();
-        throw std::runtime_error("RAND_bytes warmup failed in DlqCrypto constructor");
+        throw std::runtime_error("RAND_bytes startup check failed in DlqCrypto constructor");
     }
 }
 

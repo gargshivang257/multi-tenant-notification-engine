@@ -42,6 +42,12 @@ WorkerPool::WorkerPool(size_t total_threads,
     dlq_cfg.redis_port = config_.dlq_redis_port;
     dlq_cfg.stream_key = config_.dlq_stream_key;
     dlq_cfg.fallback_file_path = config_.dlq_fallback_path;
+    dlq_cfg.body_mode = config_.dlq_body_mode;
+    dlq_cfg.retention_seconds = config_.dlq_retention_seconds;
+    dlq_cfg.crypto = config_.dlq_crypto;
+    if (config_.dlq_now_s) {
+        dlq_cfg.now_s = config_.dlq_now_s;
+    }
     dlq_manager_ = std::make_unique<DlqManager>(std::move(dlq_cfg));
 
     local_queues_.reserve(total_threads_);

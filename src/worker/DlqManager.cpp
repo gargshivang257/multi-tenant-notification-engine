@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -107,8 +108,27 @@ DlqRecord ParseJsonlRecord(const std::string& line) {
 
 } // namespace
 
+void ValidateDlqConfig(const DlqConfig& cfg) {
+    constexpr int64_t kMinRetentionSeconds = 3600;
+    constexpr int64_t kMaxRetentionSeconds = 90LL * 86400LL;
+
+    if (cfg.body_mode == dlq_record::DlqBodyMode::ENCRYPTED && !cfg.crypto) {
+        throw std::invalid_argument(
+            "DLQ body_mode=encrypted requires a configured DlqCrypto instance");
+    }
+    if (cfg.retention_seconds < kMinRetentionSeconds ||
+        cfg.retention_seconds > kMaxRetentionSeconds) {
+        throw std::invalid_argument(
+            "DLQ retention_seconds must be within [3600, 7776000] (1h to 90d)");
+    }
+}
+
 DlqManager::DlqManager(DlqConfig config)
     : config_(std::move(config)) {
+    ValidateDlqConfig(config_);
+    if (!config_.now_s) {
+        config_.now_s = DefaultDlqNowSeconds;
+    }
     if (config_.stream_key.empty()) {
         config_.stream_key = "dlq:notifications";
     }
