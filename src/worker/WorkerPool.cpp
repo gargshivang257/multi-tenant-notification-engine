@@ -42,6 +42,12 @@ WorkerPool::WorkerPool(size_t total_threads,
     dlq_cfg.redis_port = config_.dlq_redis_port;
     dlq_cfg.stream_key = config_.dlq_stream_key;
     dlq_cfg.fallback_file_path = config_.dlq_fallback_path;
+    dlq_cfg.body_mode = config_.dlq_body_mode;
+    dlq_cfg.retention_seconds = config_.dlq_retention_seconds;
+    dlq_cfg.crypto = config_.dlq_crypto;
+    if (config_.dlq_now_s) {
+        dlq_cfg.now_s = config_.dlq_now_s;
+    }
     dlq_manager_ = std::make_unique<DlqManager>(std::move(dlq_cfg));
 
     local_queues_.reserve(total_threads_);
@@ -354,6 +360,11 @@ size_t WorkerPool::ReplayDlq(size_t max_batch) {
     std::vector<DlqRecord> replayed;
     replayed.reserve(entries.size());
     for (auto& rec : entries) {
+        // Step 4 bisectability guard (replaced by DecodeForReplay in Step 5):
+        // fail closed on any v1 record so we never replay a redacted/placeholder body.
+        if (rec.sanitized_json.find("\"v\"") != std::string::npos) {
+            continue;
+        }
         NotificationPayload replay_payload = rec.payload;
         if (EnqueueReplayPayload(std::move(replay_payload), true)) {
             replayed.push_back(std::move(rec));

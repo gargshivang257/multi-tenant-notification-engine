@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -189,7 +190,7 @@ TEST_F(DlqPersistenceTest, RealRedis_ForkKill9PersistsDlqAcrossRestart) {
     EXPECT_EQ(entries[0].error_detail, "503 timeout");
     EXPECT_EQ(entries[0].attempt_count, 3);
     EXPECT_GT(entries[0].timestamp_ms, 0);
-    EXPECT_NE(entries[0].sanitized_json.find("\"failed_message_id\": \"crash-dlq-1\""), std::string::npos);
+    EXPECT_NE(entries[0].sanitized_json.find("\"message_id\": \"crash-dlq-1\""), std::string::npos);
     EXPECT_NE(entries[0].sanitized_json.find("***4567"), std::string::npos);
     EXPECT_EQ(entries[0].sanitized_json.find("112233"), std::string::npos);
     EXPECT_EQ(entries[0].sanitized_json.find("15551234567"), std::string::npos);
@@ -275,7 +276,9 @@ TEST_F(DlqPersistenceTest, JsonlFsync_ForkKill9PersistsDlqAcrossRestart) {
 }
 #endif
 
-TEST_F(DlqPersistenceTest, RealRedis_ReplayBypassesDoneDedupForwardsIdempotencyKeyAndDelivers) {
+// Temporarily disabled during Step 4 bisectability guard (ReplayDlq refuses v1 records
+// until Step 5 wires DecodeForReplay and encrypted replay config).
+TEST_F(DlqPersistenceTest, DISABLED_RealRedis_ReplayBypassesDoneDedupForwardsIdempotencyKeyAndDelivers) {
     ScopedLogSuppressor suppress;
     const std::string tag = UniqueDlqTag();
     const std::string tenant = "tenant-replay-" + tag;
@@ -360,4 +363,65 @@ TEST_F(DlqPersistenceTest, RealRedis_ReplayBypassesDoneDedupForwardsIdempotencyK
 
     pool.GetDlqManager().ClearForTesting();
     idempotency.DeleteKeyForTesting(dedup_key);
+}
+
+TEST_F(DlqPersistenceTest, DISABLED_Replay_DeliversOriginalBodyAndRecipient) {
+    ScopedLogSuppressor suppress;
+    const std::string tag = UniqueDlqTag();
+    const std::filesystem::path jsonl_path =
+        std::filesystem::temp_directory_path() / ("dlq_replay_orig_" + tag + ".jsonl");
+    std::error_code ec;
+    std::filesystem::remove(jsonl_path, ec);
+
+    auto provider = std::make_shared<ToggleableRecordingProvider>();
+    provider->SetFail(true); // Force retry exhaustion -> DLQ
+
+    WorkerPoolConfig wp_cfg;
+    wp_cfg.max_retries = 2;
+    wp_cfg.retry_base_ms = 5.0;
+    wp_cfg.retry_max_ms = 10.0;
+    wp_cfg.circuit_breaker.failure_threshold = 100;
+    wp_cfg.dlq_fallback_path = jsonl_path.string();
+
+    WorkerPool pool(2, provider, wp_cfg);
+    pool.GetDlqManager().ClearForTesting();
+    pool.Start();
+
+    NotificationPayload msg{
+        "replay-orig-1",
+        "tenant-otp",
+        "+15551234567",
+        "SMS",
+        "Your OTP is 482910",
+        0,
+        std::chrono::steady_clock::now(),
+        "idem-orig-" + tag,
+        "otp_tpl"
+    };
+
+    ASSERT_TRUE(pool.EnqueuePayload(msg, true));
+
+    const auto dlq_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < dlq_deadline) {
+        if (pool.GetDlqManager().GetPersistedCount() >= 1u) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    ASSERT_EQ(pool.GetDlqManager().GetPersistedCount(), 1u);
+    ASSERT_TRUE(provider->Delivered().empty());
+
+    provider->SetFail(false);
+    EXPECT_EQ(pool.ReplayDlq(), 1u);
+
+    pool.GracefulShutdown(std::chrono::seconds(5));
+
+    const auto delivered = provider->Delivered();
+    ASSERT_EQ(delivered.size(), 1u);
+    EXPECT_EQ(delivered[0].message_id, "replay-orig-1");
+    EXPECT_EQ(delivered[0].recipient, "+15551234567");
+    EXPECT_EQ(delivered[0].body, "Your OTP is 482910");
+
+    std::filesystem::remove(jsonl_path, ec);
 }

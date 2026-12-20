@@ -31,6 +31,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Enforce test-only EncryptWithFixedIv hook is not referenced in src/
+        run: |
+          ! grep -rn --exclude='DlqCrypto.*' EncryptWithFixedIv src/
+
+      - name: Enforce no DLQ key is read from argv in src/
+        run: |
+          ! grep -rn -- "--dlq-key" src/ | grep -v 'arg == "--dlq-key" || arg.rfind("--dlq-key=", 0) == 0'
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -47,6 +55,50 @@ jobs:
 
       - name: Run unit tests
         run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke test encrypted DLQ CLI validation
+        run: |
+          set +e
+          ./build/notification_engine --dlq-body-mode encrypted > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+          grep -q "DLQ_ENCRYPTION_KEY" dlq_smoke_stderr.txt
+
+          set +e
+          ./build/notification_engine --dlq-body-mode=encrypted > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+          grep -q "DLQ_ENCRYPTION_KEY" dlq_smoke_stderr.txt
+
+          set +e
+          ./build/notification_engine --dlq-bodymode encrypted > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+          grep -q "unrecognized DLQ flag" dlq_smoke_stderr.txt
+
+          set +e
+          ./build/notification_engine --dlq-encryption-key=SMOKESECRET123 > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+          grep -q -- "--dlq-encryption-key" dlq_smoke_stderr.txt
+          ! grep -q "SMOKESECRET123" dlq_smoke_stderr.txt
+
+          set +e
+          ./build/notification_engine --dlq-key abc > /dev/null 2> dlq_smoke_stderr.txt
+          rc=$?
+          set -e
+          cat dlq_smoke_stderr.txt >&2
+          test "$rc" -ne 0
+          grep -q "keys must come from env or file" dlq_smoke_stderr.txt
+          rm -f dlq_smoke_stderr.txt
 
   sanitizers:
     name: Sanitizer (${{ matrix.name }})
@@ -83,6 +135,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Enforce test-only EncryptWithFixedIv hook is not referenced in src/
+        run: |
+          ! grep -rn --exclude='DlqCrypto.*' EncryptWithFixedIv src/
+
+      - name: Enforce no DLQ key is read from argv in src/
+        run: |
+          ! grep -rn -- "--dlq-key" src/ | grep -v 'arg == "--dlq-key" || arg.rfind("--dlq-key=", 0) == 0'
 
       - name: Install system dependencies
         run: |

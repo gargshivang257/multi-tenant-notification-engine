@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -89,14 +90,20 @@ int64_t ExtractJsonIntField(const std::string& json, const std::string& field) {
 DlqRecord ParseJsonlRecord(const std::string& line) {
     DlqRecord rec;
     rec.sanitized_json = line;
-    rec.payload.message_id = ExtractJsonStringField(line, "failed_message_id");
+    rec.payload.message_id = ExtractJsonStringField(line, "message_id");
+    if (rec.payload.message_id.empty()) {
+        rec.payload.message_id = ExtractJsonStringField(line, "failed_message_id");
+    }
     rec.payload.tenant_id = ExtractJsonStringField(line, "tenant_id");
     rec.payload.idempotency_key = ExtractJsonStringField(line, "idempotency_key");
     rec.payload.channel = ExtractJsonStringField(line, "channel");
     rec.payload.template_id = ExtractJsonStringField(line, "template_id");
     rec.payload.recipient = ExtractJsonStringField(line, "recipient");
     rec.payload.body = ExtractJsonStringField(line, "body");
-    const std::string cat_str = ExtractJsonStringField(line, "error_category");
+    std::string cat_str = ExtractJsonStringField(line, "category");
+    if (cat_str.empty()) {
+        cat_str = ExtractJsonStringField(line, "error_category");
+    }
     rec.category = DlqManager::StringToErrorCategory(cat_str);
     rec.error_detail = ExtractJsonStringField(line, "error");
     rec.attempt_count = static_cast<int32_t>(ExtractJsonIntField(line, "attempt_count"));
@@ -105,10 +112,69 @@ DlqRecord ParseJsonlRecord(const std::string& line) {
     return rec;
 }
 
+std::string CapString(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) {
+        return std::string(s);
+    }
+    return std::string(s.substr(0, max_bytes));
+}
+
+template <typename EntryT>
+DlqRecord LocalFallbackToDlqRecord(EntryT&& entry) {
+    DlqRecord rec;
+    rec.sanitized_json = std::forward<EntryT>(entry).record_json;
+    rec.category = entry.category;
+    rec.error_detail = std::forward<EntryT>(entry).error_detail;
+    rec.attempt_count = entry.attempt_count;
+    rec.timestamp_ms = entry.timestamp_ms;
+    rec.payload.message_id = std::forward<EntryT>(entry).message_id;
+    rec.payload.tenant_id = std::forward<EntryT>(entry).tenant_id;
+    rec.payload.idempotency_key = std::forward<EntryT>(entry).idempotency_key;
+    rec.payload.channel = std::forward<EntryT>(entry).channel;
+    rec.payload.template_id = std::forward<EntryT>(entry).template_id;
+    rec.payload.retry_count = entry.attempt_count;
+    return rec;
+}
+
 } // namespace
+
+void ValidateDlqConfig(const DlqConfig& cfg) {
+    constexpr int64_t kMinRetentionSeconds = 3600;
+    constexpr int64_t kMaxRetentionSeconds = 90LL * 86400LL;
+
+    if (cfg.body_mode == dlq_record::DlqBodyMode::ENCRYPTED && !cfg.crypto) {
+        throw std::invalid_argument(
+            "DLQ body_mode=encrypted requires a configured DlqCrypto instance");
+    }
+    if (cfg.retention_seconds < kMinRetentionSeconds ||
+        cfg.retention_seconds > kMaxRetentionSeconds) {
+        throw std::invalid_argument(
+            "DLQ retention_seconds must be within [3600, 7776000] (1h to 90d)");
+    }
+}
+
+DlqConfigStartupReport BuildDlqConfigStartupReport(const DlqConfig& cfg) {
+    const bool has_key = (cfg.crypto != nullptr);
+    const bool is_encrypted = (cfg.body_mode == dlq_record::DlqBodyMode::ENCRYPTED);
+    DlqConfigStartupReport report;
+    report.status_line =
+        std::string("[DLQ CONFIG] mode=") + (is_encrypted ? "encrypted" : "redacted") +
+        " key_loaded=" + (has_key ? "true" : "false") +
+        " kid=" + (has_key ? cfg.crypto->PrimaryKid() : std::string("none")) +
+        " retention_hours=" + std::to_string(cfg.retention_seconds / 3600);
+    if (!is_encrypted && has_key) {
+        report.warning_line =
+            "[DLQ CONFIG] WARNING: key configured but mode=redacted: new records will NOT be encrypted";
+    }
+    return report;
+}
 
 DlqManager::DlqManager(DlqConfig config)
     : config_(std::move(config)) {
+    ValidateDlqConfig(config_);
+    if (!config_.now_s) {
+        config_.now_s = DefaultDlqNowSeconds;
+    }
     if (config_.stream_key.empty()) {
         config_.stream_key = "dlq:notifications";
     }
@@ -142,7 +208,7 @@ ErrorCategory DlqManager::StringToErrorCategory(const std::string& category_str)
 bool DlqManager::PersistToRedisStream(const NotificationPayload& payload,
                                       const std::string& category_str,
                                       const std::string& error_detail,
-                                      const std::string& sanitized_json,
+                                      const std::string& record_json,
                                       int64_t timestamp_ms) {
     if (!HasRedisConnection()) {
         return false;
@@ -156,26 +222,34 @@ bool DlqManager::PersistToRedisStream(const NotificationPayload& payload,
 
     const std::string attempt_str = std::to_string(payload.retry_count);
     const std::string ts_str = std::to_string(timestamp_ms);
+    const std::string tenant_capped = CapString(payload.tenant_id, dlq_record::kMaxIdFieldBytes);
+    const std::string idem_capped = CapString(payload.idempotency_key, dlq_record::kMaxIdFieldBytes);
+    const std::string error_capped = CapString(error_detail, dlq_record::kMaxErrorDetailBytes);
+    const std::string msg_id_capped = CapString(payload.message_id, dlq_record::kMaxIdFieldBytes);
+    const std::string channel_capped = CapString(payload.channel, dlq_record::kMaxIdFieldBytes);
+    const std::string tpl_capped = CapString(payload.template_id, dlq_record::kMaxIdFieldBytes);
 
-    std::array<const char*, 23> argv = {
+    std::array<std::string_view, 23> fields = {
         "XADD",
-        config_.stream_key.c_str(),
+        config_.stream_key,
         "*",
-        "payload", sanitized_json.c_str(),
-        "tenant_id", payload.tenant_id.c_str(),
-        "idempotency_key", payload.idempotency_key.c_str(),
-        "error", error_detail.c_str(),
-        "error_category", category_str.c_str(),
-        "attempt_count", attempt_str.c_str(),
-        "timestamp", ts_str.c_str(),
-        "message_id", payload.message_id.c_str(),
-        "channel", payload.channel.c_str(),
-        "template_id", payload.template_id.c_str()
+        "payload", record_json,
+        "tenant_id", tenant_capped,
+        "idempotency_key", idem_capped,
+        "error", error_capped,
+        "error_category", category_str,
+        "attempt_count", attempt_str,
+        "timestamp", ts_str,
+        "message_id", msg_id_capped,
+        "channel", channel_capped,
+        "template_id", tpl_capped
     };
 
+    std::array<const char*, 23> argv{};
     std::array<size_t, 23> argvlen{};
-    for (size_t i = 0; i < argv.size(); ++i) {
-        argvlen[i] = std::strlen(argv[i]);
+    for (size_t i = 0; i < fields.size(); ++i) {
+        argv[i] = fields[i].data();
+        argvlen[i] = fields[i].size();
     }
 
     redisReply* reply = static_cast<redisReply*>(
@@ -250,6 +324,46 @@ bool DlqManager::AppendJsonlWithFsync(const std::string& jsonl_line) {
 #endif
 }
 
+std::string DlqManager::BuildDlqRecordJson(const NotificationPayload& payload,
+                                         const std::string& category_str,
+                                         const std::string& error_detail,
+                                         int64_t timestamp_ms) const {
+    dlq_record::DlqRecordInput input;
+    input.tenant_id = payload.tenant_id;
+    input.message_id = payload.message_id;
+    input.channel = payload.channel;
+    input.template_id = payload.template_id;
+    input.idempotency_key = payload.idempotency_key;
+    input.recipient = payload.recipient;
+    input.body = payload.body;
+    input.error_detail = error_detail;
+    input.category = category_str;
+    input.attempt_count = payload.retry_count;
+    input.timestamp_ms = timestamp_ms;
+
+    bool truncated = false;
+    std::string record_json;
+    // Mode, not key presence, selects encryption.
+    if (config_.body_mode == dlq_record::DlqBodyMode::ENCRYPTED) {
+        try {
+            const int64_t now_s = config_.now_s ? config_.now_s() : DefaultDlqNowSeconds();
+            record_json = dlq_record::EncodeEncrypted(
+                input, *config_.crypto, now_s, config_.retention_seconds, &truncated);
+        } catch (const std::exception&) {
+            MetricsEngine::Instance().IncrementDlqEncryptFailures();
+            truncated = false;
+            record_json = dlq_record::EncodeRedacted(input, &truncated);
+        }
+    } else {
+        record_json = dlq_record::EncodeRedacted(input, &truncated);
+    }
+
+    if (truncated) {
+        MetricsEngine::Instance().IncrementDlqRecordTruncated();
+    }
+    return record_json;
+}
+
 DlqPersistResult DlqManager::RouteToDeadLetterDetailed(const NotificationPayload& payload,
                                                        ErrorCategory category,
                                                        const std::string& error_detail) {
@@ -257,16 +371,18 @@ DlqPersistResult DlqManager::RouteToDeadLetterDetailed(const NotificationPayload
                                      std::chrono::system_clock::now().time_since_epoch())
                                      .count();
     const std::string category_str = ErrorCategoryToString(category);
-    const std::string sanitized_json =
-        DlqSanitizer::SerializeSanitized(payload, category_str, error_detail, timestamp_ms);
+    const std::string record_json =
+        BuildDlqRecordJson(payload, category_str, error_detail, timestamp_ms);
 
     MetricsEngine::Instance().IncrementDlqCount(payload.tenant_id, category_str);
     total_routed_.fetch_add(1, std::memory_order_relaxed);
 
-    if (PersistToRedisStream(payload, category_str, error_detail, sanitized_json, timestamp_ms)) {
+    if (PersistToRedisStream(payload, category_str, error_detail, record_json, timestamp_ms)) {
         SafeLogger::Instance().LogLine(
-            "[DLQ MANAGER] Persisted message " + payload.message_id +
-            " (" + category_str + ") to Redis Stream " + config_.stream_key + ": " + error_detail);
+            "[DLQ MANAGER] Persisted message " +
+            CapString(payload.message_id, dlq_record::kMaxIdFieldBytes) +
+            " (" + category_str + ") to Redis Stream " + config_.stream_key + ": " +
+            CapString(error_detail, dlq_record::kMaxErrorDetailBytes));
         return DlqPersistResult::REDIS_STREAM;
     }
 
@@ -274,21 +390,26 @@ DlqPersistResult DlqManager::RouteToDeadLetterDetailed(const NotificationPayload
     bool file_ok = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        local_fallback_.push_back(DlqRecord{
-            payload,
+        local_fallback_.push_back(LocalFallbackEntry{
+            record_json,
             category,
-            error_detail,
-            sanitized_json,
+            CapString(error_detail, dlq_record::kMaxErrorDetailBytes),
+            CapString(payload.message_id, dlq_record::kMaxIdFieldBytes),
+            CapString(payload.tenant_id, dlq_record::kMaxIdFieldBytes),
+            CapString(payload.idempotency_key, dlq_record::kMaxIdFieldBytes),
+            CapString(payload.channel, dlq_record::kMaxIdFieldBytes),
+            CapString(payload.template_id, dlq_record::kMaxIdFieldBytes),
             payload.retry_count,
-            timestamp_ms,
-            ""
+            timestamp_ms
         });
-        file_ok = AppendJsonlWithFsync(sanitized_json);
+        file_ok = AppendJsonlWithFsync(record_json);
     }
 
     SafeLogger::Instance().LogLine(
-        "[DLQ MANAGER] Persisted message " + payload.message_id +
-        " (" + category_str + ") to local DLQ fallback: " + error_detail);
+        "[DLQ MANAGER] Persisted message " +
+        CapString(payload.message_id, dlq_record::kMaxIdFieldBytes) +
+        " (" + category_str + ") to local DLQ fallback: " +
+        CapString(error_detail, dlq_record::kMaxErrorDetailBytes));
     return file_ok ? DlqPersistResult::JSONL_FILE : DlqPersistResult::MEMORY_ONLY;
 }
 
@@ -356,13 +477,14 @@ std::vector<DlqRecord> DlqManager::ReadPersistedEntries(size_t max_batch) const 
                             else if (k == "tenant_id") rec.payload.tenant_id = v;
                             else if (k == "idempotency_key") rec.payload.idempotency_key = v;
                             else if (k == "error") rec.error_detail = v;
-                            else if (k == "error_category") rec.category = StringToErrorCategory(v);
-                            else if (k == "attempt_count") {
+                            else if (k == "error_category" || k == "category") {
+                                rec.category = StringToErrorCategory(v);
+                            } else if (k == "attempt_count") {
                                 rec.attempt_count = std::stoi(v);
                                 rec.payload.retry_count = rec.attempt_count;
                             } else if (k == "timestamp") {
                                 rec.timestamp_ms = std::stoll(v);
-                            } else if (k == "message_id") {
+                            } else if (k == "message_id" || k == "failed_message_id") {
                                 rec.payload.message_id = v;
                             } else if (k == "channel") {
                                 rec.payload.channel = v;
@@ -370,6 +492,20 @@ std::vector<DlqRecord> DlqManager::ReadPersistedEntries(size_t max_batch) const 
                                 rec.payload.template_id = v;
                             }
                         }
+                    }
+                    if (rec.payload.message_id.empty() && !rec.sanitized_json.empty()) {
+                        rec.payload.message_id = ExtractJsonStringField(rec.sanitized_json, "message_id");
+                        if (rec.payload.message_id.empty()) {
+                            rec.payload.message_id =
+                                ExtractJsonStringField(rec.sanitized_json, "failed_message_id");
+                        }
+                    }
+                    if (rec.category == ErrorCategory::NONE && !rec.sanitized_json.empty()) {
+                        std::string cat_str = ExtractJsonStringField(rec.sanitized_json, "category");
+                        if (cat_str.empty()) {
+                            cat_str = ExtractJsonStringField(rec.sanitized_json, "error_category");
+                        }
+                        rec.category = StringToErrorCategory(cat_str);
                     }
                     if (rec.payload.recipient.empty() && !rec.sanitized_json.empty()) {
                         rec.payload.recipient = ExtractJsonStringField(rec.sanitized_json, "recipient");
@@ -402,7 +538,7 @@ std::vector<DlqRecord> DlqManager::ReadPersistedEntries(size_t max_batch) const 
                              : std::min(max_batch, local_fallback_.size());
     records.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        records.push_back(local_fallback_[i]);
+        records.push_back(LocalFallbackToDlqRecord(local_fallback_[i]));
     }
     return records;
 }
@@ -462,7 +598,7 @@ std::vector<DlqRecord> DlqManager::DrainDlq(size_t max_batch) {
     size_t count = std::min(max_batch, local_fallback_.size());
     drained.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        drained.push_back(std::move(local_fallback_.front()));
+        drained.push_back(LocalFallbackToDlqRecord(std::move(local_fallback_.front())));
         local_fallback_.pop_front();
     }
     return drained;

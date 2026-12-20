@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -32,6 +33,10 @@ struct WorkerPoolConfig {
     std::string dlq_redis_host{};
     int dlq_redis_port{0};
     std::string dlq_stream_key{"dlq:notifications"};
+    dlq_record::DlqBodyMode dlq_body_mode{dlq_record::DlqBodyMode::REDACTED};
+    int64_t dlq_retention_seconds{86400};
+    std::shared_ptr<const DlqCrypto> dlq_crypto{nullptr};
+    std::function<int64_t()> dlq_now_s{DefaultDlqNowSeconds};
     size_t deque_capacity{1024};
     IdempotencyEngine* idempotency_engine{nullptr};
     std::chrono::seconds confirm_ttl{86400};

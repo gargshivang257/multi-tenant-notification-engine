@@ -3,21 +3,44 @@
 
 #include "gateway/IdempotencyEngine.hpp"
 #include "gateway/NotificationPayload.hpp"
+#include "worker/DlqCrypto.hpp"
+#include "worker/DlqRecord.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
+
+inline int64_t DefaultDlqNowSeconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 
 struct DlqConfig {
     std::string redis_host{};
     int redis_port{0};
     std::string stream_key{"dlq:notifications"};
     std::string fallback_file_path{};
+    dlq_record::DlqBodyMode body_mode{dlq_record::DlqBodyMode::REDACTED};
+    int64_t retention_seconds{86400};
+    std::shared_ptr<const DlqCrypto> crypto{nullptr};
+    std::function<int64_t()> now_s{DefaultDlqNowSeconds};
 };
+
+struct DlqConfigStartupReport {
+    std::string status_line;
+    std::optional<std::string> warning_line;
+};
+
+void ValidateDlqConfig(const DlqConfig& cfg);
+DlqConfigStartupReport BuildDlqConfigStartupReport(const DlqConfig& cfg);
 
 struct DlqRecord {
     NotificationPayload payload;
@@ -71,10 +94,27 @@ public:
     void ClearForTesting();
 
 private:
+    struct LocalFallbackEntry {
+        std::string record_json;
+        ErrorCategory category{ErrorCategory::NONE};
+        std::string error_detail;
+        std::string message_id;
+        std::string tenant_id;
+        std::string idempotency_key;
+        std::string channel;
+        std::string template_id;
+        int32_t attempt_count{0};
+        int64_t timestamp_ms{0};
+    };
+
+    std::string BuildDlqRecordJson(const NotificationPayload& payload,
+                                   const std::string& category_str,
+                                   const std::string& error_detail,
+                                   int64_t timestamp_ms) const;
     bool PersistToRedisStream(const NotificationPayload& payload,
                               const std::string& category_str,
                               const std::string& error_detail,
-                              const std::string& sanitized_json,
+                              const std::string& record_json,
                               int64_t timestamp_ms);
     bool AppendJsonlWithFsync(const std::string& jsonl_line);
     std::vector<DlqRecord> ReadJsonlFile(size_t max_batch) const;
@@ -83,7 +123,7 @@ private:
     std::unique_ptr<RedisConnectionPool> redis_pool_;
 
     mutable std::mutex mutex_;
-    std::deque<DlqRecord> local_fallback_;
+    std::deque<LocalFallbackEntry> local_fallback_;
     std::atomic<uint64_t> total_routed_{0};
 };
 

@@ -151,6 +151,20 @@ public:
         return it->second->count.load(std::memory_order_relaxed);
     }
 
+    void IncrementDlqEncryptFailures() noexcept {
+        dlq_encrypt_failures_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t GetDlqEncryptFailuresTotal() const noexcept {
+        return dlq_encrypt_failures_total_.load(std::memory_order_relaxed);
+    }
+
+    void IncrementDlqRecordTruncated() noexcept {
+        dlq_record_truncated_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t GetDlqRecordTruncatedTotal() const noexcept {
+        return dlq_record_truncated_total_.load(std::memory_order_relaxed);
+    }
+
     void UpdateQueueDepth(int64_t current_depth) {
         queue_depth_.store(current_depth, std::memory_order_relaxed);
     }
@@ -292,6 +306,8 @@ public:
         lease_renewals_total_.store(0, std::memory_order_relaxed);
         lease_lost_total_.store(0, std::memory_order_relaxed);
         reclaim_deferred_total_.store(0, std::memory_order_relaxed);
+        dlq_encrypt_failures_total_.store(0, std::memory_order_relaxed);
+        dlq_record_truncated_total_.store(0, std::memory_order_relaxed);
     }
 
     void DumpMetricsReport() {
@@ -317,6 +333,11 @@ public:
                           << "\", status=\"5xx\"}: " << counters->failure.load() << "\n";
             }
         }
+
+        std::cout << "dlq_encrypt_failures_total: "
+                  << dlq_encrypt_failures_total_.load(std::memory_order_relaxed) << "\n";
+        std::cout << "dlq_record_truncated_total: "
+                  << dlq_record_truncated_total_.load(std::memory_order_relaxed) << "\n";
 
         double avg_latency = GetAverageDeliveryLatency();
         std::cout << "notification_delivery_latency_seconds (average): " << avg_latency << "s\n";
@@ -418,6 +439,16 @@ public:
             }
         }
 
+        ss << "\n# HELP dlq_encrypt_failures_total Total DLQ encryption failures that fell back to redacted mode.\n"
+           << "# TYPE dlq_encrypt_failures_total counter\n"
+           << "dlq_encrypt_failures_total "
+           << dlq_encrypt_failures_total_.load(std::memory_order_relaxed) << "\n\n";
+
+        ss << "# HELP dlq_record_truncated_total Total DLQ records with one or more fields truncated to enforce size caps.\n"
+           << "# TYPE dlq_record_truncated_total counter\n"
+           << "dlq_record_truncated_total "
+           << dlq_record_truncated_total_.load(std::memory_order_relaxed) << "\n";
+
         return ss.str();
     }
 
@@ -465,6 +496,8 @@ private:
     std::atomic<uint64_t> lease_renewals_total_{0};
     std::atomic<uint64_t> lease_lost_total_{0};
     std::atomic<uint64_t> reclaim_deferred_total_{0};
+    std::atomic<uint64_t> dlq_encrypt_failures_total_{0};
+    std::atomic<uint64_t> dlq_record_truncated_total_{0};
 };
 
 #endif 
