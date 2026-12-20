@@ -151,6 +151,20 @@ public:
         return it->second->count.load(std::memory_order_relaxed);
     }
 
+    void IncrementDlqEncryptFailures() noexcept {
+        dlq_encrypt_failures_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t GetDlqEncryptFailuresTotal() const noexcept {
+        return dlq_encrypt_failures_total_.load(std::memory_order_relaxed);
+    }
+
+    void IncrementDlqRecordTruncated() noexcept {
+        dlq_record_truncated_total_.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t GetDlqRecordTruncatedTotal() const noexcept {
+        return dlq_record_truncated_total_.load(std::memory_order_relaxed);
+    }
+
     void UpdateQueueDepth(int64_t current_depth) {
         queue_depth_.store(current_depth, std::memory_order_relaxed);
     }
@@ -292,6 +306,8 @@ public:
         lease_renewals_total_.store(0, std::memory_order_relaxed);
         lease_lost_total_.store(0, std::memory_order_relaxed);
         reclaim_deferred_total_.store(0, std::memory_order_relaxed);
+        dlq_encrypt_failures_total_.store(0, std::memory_order_relaxed);
+        dlq_record_truncated_total_.store(0, std::memory_order_relaxed);
     }
 
     void DumpMetricsReport() {
@@ -465,6 +481,8 @@ private:
     std::atomic<uint64_t> lease_renewals_total_{0};
     std::atomic<uint64_t> lease_lost_total_{0};
     std::atomic<uint64_t> reclaim_deferred_total_{0};
+    std::atomic<uint64_t> dlq_encrypt_failures_total_{0};
+    std::atomic<uint64_t> dlq_record_truncated_total_{0};
 };
 
 #endif 

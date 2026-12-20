@@ -94,6 +94,10 @@ public:
     void ClearForTesting();
 
 private:
+    std::string BuildDlqRecordJson(const NotificationPayload& payload,
+                                   const std::string& category_str,
+                                   const std::string& error_detail,
+                                   int64_t timestamp_ms) const;
     bool PersistToRedisStream(const NotificationPayload& payload,
                               const std::string& category_str,
                               const std::string& error_detail,
